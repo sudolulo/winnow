@@ -30,13 +30,24 @@ Frigate's UI are never mapped here and are never touched by quality replacement.
 import fcntl
 import json
 import logging
+import math
 import os
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 from .frigate_api import _get_frigate_url, delete_frigate_person_files
+from .http import check_stop
 
 logger = logging.getLogger(__name__)
+
+
+class TrackerReadError(RuntimeError):
+    """Existing tracker cannot safely be read."""
+
+
+class TrackerWriteError(RuntimeError):
+    """Tracker write failed; after replacement durability may be uncertain."""
 
 UPLOAD_TRACKER_FILE = "frigate_uploaded_ids.json"
 REJECT_TRACKER_FILE = "frigate_rejected_ids.json"
@@ -53,6 +64,8 @@ _BATCH_FLUSH_EVERY = 10
 # Reduces per-call JSON reads from O(calls) to O(1) after the first load.
 # Keyed by full path so tests with isolated tmp dirs never share entries.
 _cache: dict[str, dict] = {}
+# Last observed/replaced bytes, for fail-closed recovery after releasing a failed batch.
+_disk_bytes: dict[str, bytes | None] = {}
 _deferred: set[str] = set()  # paths whose disk writes are batched until flush_batch()
 _dirty: set[str] = set()    # deferred paths that received at least one _save during the batch
 _batch_writes: dict[str, int] = {}  # deferred _save calls since the last disk write, per path
@@ -88,11 +101,19 @@ def _acquire_lock() -> None:
         fd = os.open(path, os.O_CREAT | os.O_RDWR)
         fcntl.flock(fd, fcntl.LOCK_EX)  # blocks until any other process's lock is released
         _lock_fd = fd
+        try:
+            for key in _dirty:
+                _check_disk_unchanged(Path(key))
+        except Exception:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            _lock_fd = None
+            raise
         # Cache entries not part of an in-progress deferred batch may be stale —
         # another process could have written to disk since we last read them.
         # Drop them so the critical section that follows re-reads from disk.
         for key in list(_cache):
-            if key not in _deferred:
+            if key not in _deferred and key not in _dirty:
                 del _cache[key]
     _lock_depth += 1
 
@@ -118,32 +139,130 @@ def _locked():
         _release_lock()
 
 
+def _validate_tracker(data: object) -> None:
+    if not isinstance(data, dict):
+        raise ValueError("root must be an object")
+    for key in ("uploaded_asset_ids", "rejected_asset_ids"):
+        if key in data and (not isinstance(data[key], list) or
+                            not all(isinstance(item, str) for item in data[key])):
+            raise ValueError(f"{key} must be a list of strings")
+    if "eligibility_schema_version" in data or "by_identity" in data:
+        if type(data.get("eligibility_schema_version")) is not int or data["eligibility_schema_version"] != 1:
+            raise ValueError("unsupported eligibility schema version")
+        scopes = data.get("by_identity")
+        if not isinstance(scopes, dict):
+            raise ValueError("by_identity must be an object")
+        for instance, persons in scopes.items():
+            if not isinstance(instance, str) or not instance or not isinstance(persons, dict):
+                raise ValueError("invalid identity instance")
+            for person_id, entry in persons.items():
+                if not isinstance(person_id, str) or not person_id or not isinstance(entry, dict):
+                    raise ValueError("invalid identity person")
+                name, ids = entry.get("person_name"), entry.get("asset_ids")
+                if (
+                    not isinstance(name, str) or not name or not isinstance(ids, list)
+                    or not all(isinstance(i, str) for i in ids)
+                ):
+                    raise ValueError("invalid identity entry")
+    people = data.get("by_person", {})
+    if not isinstance(people, dict):
+        raise ValueError("by_person must be an object")
+    for entry in people.values():
+        if isinstance(entry, list):
+            ids = entry
+        elif isinstance(entry, dict):
+            ids = entry.get("asset_ids", [])
+            for key in ("scores", "frigate_scores", "frigate_files", "crop_dims"):
+                if key in entry and not isinstance(entry[key], dict):
+                    raise ValueError(f"{key} must be an object")
+            for key in ("scores", "frigate_scores"):
+                if any(type(v) not in (int, float) or not math.isfinite(v)
+                       for v in entry.get(key, {}).values()):
+                    raise ValueError(f"{key} values must be finite numbers")
+            if any(not isinstance(v, str) for v in entry.get("frigate_files", {}).values()):
+                raise ValueError("frigate_files values must be strings")
+            if any(not isinstance(v, list) or len(v) != 2 or
+                   any(type(n) is not int or n <= 0 for n in v)
+                   for v in entry.get("crop_dims", {}).values()):
+                raise ValueError("crop_dims values must be pairs of positive integers")
+            if "frigate_count" in entry and (type(entry["frigate_count"]) is not int or
+                                              entry["frigate_count"] < 0):
+                raise ValueError("frigate_count must be a nonnegative integer")
+        else:
+            raise ValueError("person entry must be a list or object")
+        if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+            raise ValueError("asset_ids must be a list of strings")
+
+
 def _load(filename: str) -> dict:
     path = _tracker_path(filename)
     key = str(path)
     if key in _cache:
         return _cache[key]
-    data: dict = {}
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Could not load tracker {filename}: {e}")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        data = json.loads(raw)
+        _validate_tracker(data)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise TrackerReadError(f"Cannot read tracker {path}: dangling path") from None
+        data = {}
+        raw = None
+    except (OSError, UnicodeError, ValueError, OverflowError) as e:
+        raise TrackerReadError(f"Cannot read tracker {path}: {e}") from e
     _cache[key] = data
+    _disk_bytes[key] = raw
     return data
 
 
-def _write_to_disk(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+def _check_disk_unchanged(path: Path) -> None:
     try:
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
+        current = path.read_bytes()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise TrackerReadError(f"Cannot read tracker {path}: dangling path") from None
+        current = None
+    except OSError as e:
+        raise TrackerReadError(f"Cannot read tracker {path}: {e}") from e
+    if current != _disk_bytes.get(str(path)):
+        raise TrackerWriteError(
+            f"Tracker {path} changed while dirty state was retained; "
+            "preserve both versions and resolve the conflict before retrying"
+        )
+
+
+def _write_to_disk(path: Path, data: dict) -> None:
+    # Requires a local filesystem with atomic replacement and directory fsync.
+    if str(path) in _dirty:
+        _check_disk_unchanged(path)
+    tmp = None
+    replaced = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        tmp = Path(name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            payload = json.dumps(data, indent=2)
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+        replaced = True
+        _disk_bytes[str(path)] = payload.encode("utf-8")
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception as e:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove temporary tracker file %s", tmp)
+        detail = "replacement occurred; durability uncertain" if replaced else "replacement not completed"
+        raise TrackerWriteError(f"Cannot write tracker {path}: {detail}: {e}") from e
 
 
 def _save(filename: str, data: dict) -> None:
@@ -183,19 +302,15 @@ def begin_batch(filename: str) -> None:
     _acquire_lock()
     path = _tracker_path(filename)
     key = str(path)
-    if key in _deferred and key in _dirty:
-        try:
+    try:
+        if key in _dirty:
             _write_to_disk(path, _cache[key])
-        except Exception:
-            logger.warning(
-                "begin_batch: could not flush leftover deferred state for %s"
-                " — partial progress may be lost",
-                path,
-            )
-        _deferred.discard(key)
-        _dirty.discard(key)
-    _deferred.add(key)
-    _batch_writes[key] = 0
+            _dirty.discard(key)
+        _deferred.add(key)
+        _batch_writes[key] = 0
+    except Exception:
+        _release_lock()
+        raise
 
 
 def flush_batch(filename: str) -> None:
@@ -207,13 +322,15 @@ def flush_batch(filename: str) -> None:
     """
     path = _tracker_path(filename)
     key = str(path)
+    if _lock_depth == 0:
+        _acquire_lock()
     try:
-        if key in _dirty and key in _cache:
+        if key in _dirty:
             _write_to_disk(path, _cache[key])
-    finally:
         _deferred.discard(key)
         _dirty.discard(key)
         _batch_writes.pop(key, None)
+    finally:
         _release_lock()
 
 
@@ -231,7 +348,7 @@ def _get_ids(entry: list | dict) -> list[str]:
 def _migrate_entry(entry: list | dict) -> dict:
     """Ensure by_person entry is in the current dict format."""
     if isinstance(entry, list):
-        return {"asset_ids": sorted(entry), "scores": {}, "frigate_scores": {}, "frigate_files": {}, "crop_dims": {}}
+        return {"asset_ids": list(entry), "scores": {}, "frigate_scores": {}, "frigate_files": {}, "crop_dims": {}}
     # Copy top-level and all nested dicts so callers' mutations never reach the cache.
     result = dict(entry)
     result["asset_ids"] = list(result.get("asset_ids", []))
@@ -249,17 +366,38 @@ def _mark(
     score: float | None = None,
     crop_dims: tuple[int, int] | None = None,
     frigate_score: float | None = None,
+    *, instance: str | None = None, person_id: str | None = None,
 ) -> None:
+    _validate_identity(instance, person_id)
     if not person_name:
         logger.warning("_mark called with empty person_name for asset %s — asset not recorded", asset_id)
         return
     with _locked():
         data = _load(filename)
+        new_data = dict(data)
+        if instance is not None:
+            scopes = dict(data.get("by_identity", {}))
+            persons = dict(scopes.get(instance, {}))
+            scoped = dict(persons.get(person_id, {}))
+            scoped["person_name"] = person_name
+            scoped["asset_ids"] = sorted(set(scoped.get("asset_ids", [])) | {asset_id})
+            persons[person_id] = scoped
+            scopes[instance] = persons
+            new_data["eligibility_schema_version"] = 1
+            new_data["by_identity"] = scopes
+        if instance is not None and filename == REJECT_TRACKER_FILE:
+            _save(filename, new_data)
+            return
         by_person = dict(data.get("by_person", {}))
         entry = _migrate_entry(by_person.get(person_name, {}))
-        ids = set(entry["asset_ids"])
-        ids.add(asset_id)
-        entry["asset_ids"] = sorted(ids)
+        if instance is None:
+            if isinstance(by_person.get(person_name), list):
+                if asset_id not in entry["asset_ids"]:
+                    entry["asset_ids"].append(asset_id)
+            else:
+                ids = set(entry["asset_ids"])
+                ids.add(asset_id)
+                entry["asset_ids"] = sorted(ids)
         if score is not None:
             entry["scores"][asset_id] = round(score, 4)
         if crop_dims is not None:
@@ -267,10 +405,21 @@ def _mark(
         if frigate_score is not None:
             entry["frigate_scores"][asset_id] = round(frigate_score, 4)
         by_person[person_name] = entry
-        new_data = dict(data)
         new_data["by_person"] = by_person
         _save(filename, new_data)
     logger.debug("Marked %s in %s (%s)", asset_id, filename, person_name)
+
+
+def _validate_identity(instance: str | None, person_id: str | None) -> None:
+    if instance is None and person_id is None:
+        return
+    if not isinstance(instance, str) or not instance or not isinstance(person_id, str) or not person_id:
+        raise ValueError("instance and person_id must be nonempty strings together")
+
+
+def _scoped_entries(data: dict):
+    for persons in data.get("by_identity", {}).values():
+        yield from persons.values()
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -281,6 +430,8 @@ def load_uploaded_ids() -> set[str]:
     data = _load(UPLOAD_TRACKER_FILE)
     ids = {aid for e in data.get("by_person", {}).values() for aid in _get_ids(e)}
     ids.update(data.get("uploaded_asset_ids", []))  # backward compat with pre-0.6.1 files
+    for entry in _scoped_entries(data):
+        ids.update(entry["asset_ids"])
     return ids
 
 
@@ -290,6 +441,8 @@ def load_rejected_ids() -> set[str]:
     data = _load(REJECT_TRACKER_FILE)
     ids = {aid for e in data.get("by_person", {}).values() for aid in _get_ids(e)}
     ids.update(data.get("rejected_asset_ids", []))  # backward compat with pre-0.6.1 files
+    for entry in _scoped_entries(data):
+        ids.update(entry["asset_ids"])
     return ids
 
 
@@ -299,12 +452,15 @@ def mark_uploaded(
     score: float | None = None,
     crop_dims: tuple[int, int] | None = None,
     frigate_score: float | None = None,
+    *, instance: str | None = None, person_id: str | None = None,
 ) -> None:
-    _mark(UPLOAD_TRACKER_FILE, asset_id, person_name, score=score, crop_dims=crop_dims, frigate_score=frigate_score)
+    _mark(UPLOAD_TRACKER_FILE, asset_id, person_name, score=score, crop_dims=crop_dims,
+          frigate_score=frigate_score, instance=instance, person_id=person_id)
 
 
-def mark_rejected(asset_id: str, person_name: str | None = None) -> None:
-    _mark(REJECT_TRACKER_FILE, asset_id, person_name)
+def mark_rejected(asset_id: str, person_name: str | None = None, *,
+                  instance: str | None = None, person_id: str | None = None) -> None:
+    _mark(REJECT_TRACKER_FILE, asset_id, person_name, instance=instance, person_id=person_id)
 
 
 
@@ -468,13 +624,42 @@ def find_by_crop_dimension(size: int) -> list[dict]:
 
 
 def update_frigate_count(person_name: str, count: int) -> None:
-    """Record Frigate's authoritative training image count for a person."""
+    """Record Frigate's authoritative training image count for a person.
+
+    Compatible wrapper around update_frigate_counts().
+    """
+    update_frigate_counts({person_name: count})
+
+
+def update_frigate_counts(counts: dict[str, int]) -> None:
+    """Record observed Frigate training image counts for many people at once.
+
+    One locked read/update/save cycle; the tracker is saved only when at least one
+    stored legacy frigate_count value changes. Unrelated top-level, by_identity and
+    per-person fields are preserved, and the cached tracker is never mutated in
+    place (copy-on-write), so a failed save leaves the previous state intact unless
+    an open batch retains it as dirty. No network calls are made under the lock.
+    Read and immediate write failures propagate from this call; within an open
+    deferred batch below its early-write threshold the write happens at flush_batch().
+    """
+    if not counts:
+        return
     with _locked():
         data = _load(UPLOAD_TRACKER_FILE)
-        by_person = dict(data.get("by_person", {}))
-        entry = _migrate_entry(by_person.get(person_name, {}))
-        entry["frigate_count"] = count
-        by_person[person_name] = entry
+        current = data.get("by_person", {})
+        by_person = None
+        for person_name, count in counts.items():
+            raw = current.get(person_name)
+            if (isinstance(raw, dict) and "frigate_count" in raw
+                    and type(raw["frigate_count"]) is type(count) and raw["frigate_count"] == count):
+                continue
+            if by_person is None:
+                by_person = dict(current)
+            entry = _migrate_entry(by_person.get(person_name, {}))
+            entry["frigate_count"] = count
+            by_person[person_name] = entry
+        if by_person is None:
+            return
         new_data = dict(data)
         new_data["by_person"] = by_person
         _save(UPLOAD_TRACKER_FILE, new_data)
@@ -497,6 +682,10 @@ def reset_all_people() -> None:
             if not frigate_filenames:
                 continue
             if frigate_url:
+                # After a stop no next person's delete starts and the trackers are
+                # not wiped, so undeleted people keep their mappings; already
+                # deleted files are pruned from mappings by a later run.
+                check_stop()
                 if delete_frigate_person_files(person_name, frigate_filenames):
                     logger.info(f"Deleted {len(frigate_filenames)} Frigate file(s) for {person_name}")
                 else:
@@ -533,11 +722,18 @@ def reset_person(person_name: str) -> None:
             src = upload_data if filename == UPLOAD_TRACKER_FILE else _load(REJECT_TRACKER_FILE)
             by_person = dict(src.get("by_person", {}))  # copy so pop() does not mutate the cache
             tracker_entry = by_person.pop(person_name, None)
-            if tracker_entry is not None:
+            scopes = {instance: {pid: entry for pid, entry in persons.items()
+                                  if entry["person_name"] != person_name}
+                      for instance, persons in src.get("by_identity", {}).items()}
+            scoped_changed = scopes != src.get("by_identity", {})
+            if tracker_entry is not None or scoped_changed:
                 data = dict(src)
-                data["by_person"] = by_person
+                if tracker_entry is not None:
+                    data["by_person"] = by_person
+                if scoped_changed:
+                    data["by_identity"] = scopes
                 flat_key = _flat_key(filename)
-                person_ids = set(_get_ids(tracker_entry))
+                person_ids = set(_get_ids(tracker_entry)) if tracker_entry is not None else set()
                 if person_ids and flat_key in data and not isinstance(data[flat_key], list):
                     logger.warning(
                         "reset_person: %s has unexpected type for %s (%s) — skipping flat-list cleanup;"
@@ -556,16 +752,24 @@ def reset_person(person_name: str) -> None:
 
 def get_person_summary() -> dict[str, dict]:
     """Return {person_name: {uploaded, rejected, frigate_count, scores, frigate_files}} for display/capacity."""
-    uploaded_data = _load(UPLOAD_TRACKER_FILE).get("by_person", {})
-    rejected_data = _load(REJECT_TRACKER_FILE).get("by_person", {})
-    names = set(uploaded_data) | set(rejected_data)
+    upload_root = _load(UPLOAD_TRACKER_FILE)
+    reject_root = _load(REJECT_TRACKER_FILE)
+    uploaded_data = upload_root.get("by_person", {})
+    rejected_data = reject_root.get("by_person", {})
+    uploaded_scoped = list(_scoped_entries(upload_root))
+    rejected_scoped = list(_scoped_entries(reject_root))
+    names = set(uploaded_data) | set(rejected_data) | {e["person_name"] for e in uploaded_scoped + rejected_scoped}
     result = {}
     for name in sorted(names):
         u_entry = _migrate_entry(uploaded_data.get(name, {}))
         r_entry = _migrate_entry(rejected_data.get(name, {}))
         result[name] = {
-            "uploaded": len(u_entry["asset_ids"]),
-            "rejected": len(r_entry["asset_ids"]),
+            "uploaded": len(set(u_entry["asset_ids"]) | {
+                aid for e in uploaded_scoped if e["person_name"] == name for aid in e["asset_ids"]
+            }),
+            "rejected": len(set(r_entry["asset_ids"]) | {
+                aid for e in rejected_scoped if e["person_name"] == name for aid in e["asset_ids"]
+            }),
             "frigate_count": u_entry.get("frigate_count"),
             "scores": u_entry["scores"],
             "frigate_files": u_entry["frigate_files"],
@@ -576,11 +780,33 @@ def get_person_summary() -> dict[str, dict]:
 def filter_already_uploaded(
     asset_ids: list[str],
     retry_rejected: bool = False,
+    *, person_name: str | None = None, instance: str | None = None, person_id: str | None = None,
 ) -> list[str]:
-    """Return asset IDs not yet uploaded (and not rejected, unless retry_rejected)."""
-    exclude = load_uploaded_ids()
-    if not retry_rejected:
-        exclude |= load_rejected_ids()
+    """Return eligible IDs, conservatively retaining applicable historical exclusions."""
+    _validate_identity(instance, person_id)
+    if person_name is None and instance is None:
+        exclude = load_uploaded_ids()
+        if not retry_rejected:
+            exclude |= load_rejected_ids()
+    else:
+        exclude = set()
+        historical = set()
+        filenames = [UPLOAD_TRACKER_FILE] + ([] if retry_rejected else [REJECT_TRACKER_FILE])
+        for filename in filenames:
+            data = _load(filename)
+            historical.update(data.get(_flat_key(filename), []))
+            historical.update(_get_ids(data.get("by_person", {}).get(person_name, {})))
+            if instance is not None:
+                entry = data.get("by_identity", {}).get(instance, {}).get(person_id)
+                if entry is not None:
+                    exclude.update(entry["asset_ids"])
+            else:
+                for entry in _scoped_entries(data):
+                    if entry["person_name"] == person_name:
+                        exclude.update(entry["asset_ids"])
+        if historical.intersection(asset_ids):
+            logger.warning("Historical named or identity-unknown flat exclusions apply; identity cannot be inferred")
+        exclude.update(historical)
     new_ids = [aid for aid in asset_ids if aid not in exclude]
     skipped = len(asset_ids) - len(new_ids)
     if skipped:

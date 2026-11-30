@@ -1,15 +1,19 @@
 name: Create GitHub Release
 
-# Runs only on a pushed protected v* tag. The release image jobs below
-# (build, merge, build-cpu, build-rocm, build-intel) are deliberate copies of
-# the jobs in docker-publish.yml. They were previously reached through a
-# reusable-workflow build-images job; that path is no longer used, and a
-# separate tag-triggered workflow could not wait for this release
-# job. Inlining keeps the original ordering: no release image is pushed unless
-# the release job succeeds (every entry image job needs: release; merge needs
-# release and build). YAML anchors are not used because the CI gate's
-# workflow parser does not support them. Keep both copies in sync; the only
-# intended differences are the needs: edges here and the trigger refs.
+# Runs only on a pushed protected v* tag. The `source` job resolves the tag
+# once to an immutable commit SHA; the reusable quality gate
+# (quality.yml) runs on exactly that SHA, and the release job needs the gate.
+# The release image jobs below (build, merge, build-cpu, build-rocm,
+# build-intel) are deliberate copies of the jobs in docker-publish.yml. They
+# were previously reached through a reusable-workflow build-images job; that
+# path is no longer used, and a separate tag-triggered workflow could not wait
+# for this release job. Inlining keeps the original ordering: no release image
+# is pushed unless the quality gate and the release job succeed (every entry
+# image job needs: source, quality and release; merge also needs build). YAML
+# anchors are not used because the CI gate's workflow parser does not support
+# them. Keep both copies in sync; the only intended differences are the needs:
+# edges here, and the source job, which resolves a tag here and a dev push in
+# docker-publish.yml but exposes the same outputs.
 on:
   push:
     tags: ["v*"]
@@ -23,24 +27,23 @@ env:
   IMAGE_NAME: sudolulo/winnow
 
 jobs:
-  release:
-    name: Create GitHub Release
+  source:
+    name: Resolve release source and version
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.source.outputs.tag }}
+      version: ${{ steps.source.outputs.version }}
+      build_version: ${{ steps.source.outputs.version }}
     steps:
-      - name: Free up disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /opt/ghc
-          sudo rm -rf "/usr/local/share/boost"
-          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
-          echo "Disk space freed."
-
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
@@ -48,8 +51,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.13
 
-      - name: Ensure lockfile is current
-        run: uv lock
+      - name: Check lockfile is current (non-mutating)
+        run: uv lock --check
 
       - name: Resolve tag name
         id: tag
@@ -65,10 +68,83 @@ jobs:
           echo "TAG=${TAG}" >> "$GITHUB_OUTPUT"
           echo "VERSION=${TAG#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve immutable source and check versions
+        id: source
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          TAG: ${{ steps.tag.outputs.TAG }}
+          VERSION: ${{ steps.tag.outputs.VERSION }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "source is not an immutable commit id"
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ] || fail "checked-out HEAD differs from $SOURCE_SHA"
+          [ "$TAG" = "v$VERSION" ] || fail "tag $TAG does not match version $VERSION"
+          # Releases must come from main's history.
+          if ! git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null; then
+            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" || fail "cannot fetch origin/main"
+          fi
+          git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main \
+            || fail "source $SOURCE_SHA is not an ancestor of origin/main"
+          PYPROJECT_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          LOCK_VERSION=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "winnow"))')
+          [ "$VERSION" = "$PYPROJECT_VERSION" ] || fail "release version $VERSION != pyproject.toml version $PYPROJECT_VERSION"
+          [ "$VERSION" = "$LOCK_VERSION" ] || fail "release version $VERSION != uv.lock winnow version $LOCK_VERSION"
+          TAG_SHA=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}") || fail "pushed tag $TAG is not present in the checkout"
+          [ "$TAG_SHA" = "$SOURCE_SHA" ] || fail "tag $TAG points to $TAG_SHA, not $SOURCE_SHA"
+          {
+            echo "sha=$SOURCE_SHA"
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+  quality:
+    name: Quality gate
+    needs: source
+    uses: ./.github/workflows/quality.yml
+    with:
+      sha: ${{ needs.source.outputs.sha }}
+      version: ${{ needs.source.outputs.version }}
+    permissions:
+      contents: read
+
+  release:
+    name: Create GitHub Release
+    needs: [source, quality]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout gated source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag still points to the gated SHA
+        id: verify-tag
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          TAG: ${{ needs.source.outputs.tag }}
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "source is not an immutable commit id"
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ] || fail "checked-out HEAD differs from $SOURCE_SHA"
+          [ "$TAG" = "v$VERSION" ] || fail "tag $TAG does not match version $VERSION"
+          PYPROJECT_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          LOCK_VERSION=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "winnow"))')
+          [ "$VERSION" = "$PYPROJECT_VERSION" ] || fail "release version $VERSION != pyproject.toml version $PYPROJECT_VERSION"
+          [ "$VERSION" = "$LOCK_VERSION" ] || fail "release version $VERSION != uv.lock winnow version $LOCK_VERSION"
+          TAG_SHA=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}") || fail "tag $TAG is missing"
+          [ "$TAG_SHA" = "$SOURCE_SHA" ] || fail "tag $TAG points to $TAG_SHA, not $SOURCE_SHA"
+
       - name: Extract changelog for this version
         id: changelog
         env:
-          VERSION: ${{ steps.tag.outputs.VERSION }}
+          VERSION: ${{ needs.source.outputs.version }}
         run: |
           if [ ! -f CHANGELOG.md ]; then
             echo "⚠️ CHANGELOG.md not found, using empty notes."
@@ -91,7 +167,7 @@ jobs:
       - name: Create GitHub Release
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          RELEASE_TAG: ${{ steps.tag.outputs.TAG }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
           RELEASE_NOTES: ${{ steps.changelog.outputs.NOTES }}
         with:
           script: |
@@ -120,7 +196,7 @@ jobs:
   build:
     name: Build (linux/amd64)
     runs-on: ubuntu-latest
-    needs: release
+    needs: [source, quality, release]
     strategy:
       matrix:
         include:
@@ -141,6 +217,9 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
@@ -152,14 +231,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute build version
-        id: version
-        run: |
-          case "$GITHUB_REF" in
-            refs/tags/v*) echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "value=dev" >> "$GITHUB_OUTPUT" ;;
-          esac
-
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
@@ -167,7 +238,7 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: ${{ matrix.platform }}
-          build-args: VERSION=${{ steps.version.outputs.value }}
+          build-args: VERSION=${{ needs.source.outputs.build_version }}
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -177,6 +248,8 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected image digest"; exit 1; }
           mkdir -p /tmp/digests
           touch "/tmp/digests/${DIGEST#sha256:}"
 
@@ -191,7 +264,7 @@ jobs:
   merge:
     name: Merge multi-arch manifest
     runs-on: ubuntu-latest
-    needs: [release, build]
+    needs: [source, quality, release, build]
     permissions:
       contents: read
       packages: write
@@ -216,12 +289,10 @@ jobs:
 
       - name: Determine image tags
         id: tags
+        env:
+          INPUT_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          case "$GITHUB_REF" in
-            refs/tags/v*) INPUT_TAG="${GITHUB_REF#refs/tags/}" ;;
-            *) INPUT_TAG="" ;;
-          esac
+          IMAGE="$REGISTRY/$IMAGE_NAME"
           if [ -n "$INPUT_TAG" ]; then
             {
               echo "tags<<EOF"
@@ -239,6 +310,7 @@ jobs:
         env:
           IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
         run: |
+          set -euo pipefail
           # Step outputs arrive through env and become one argv entry each,
           # so no tag or digest value is ever parsed as shell source.
           tag_args=()
@@ -250,10 +322,10 @@ jobs:
           shopt -s nullglob
           sources=()
           for digest in *; do
-            sources+=("${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:${digest}")
+            sources+=("$REGISTRY/$IMAGE_NAME@sha256:$digest")
           done
           if [ "${#tag_args[@]}" -eq 0 ] || [ "${#sources[@]}" -eq 0 ]; then
-            echo "No image tags or digests to merge." >&2
+            echo "::error::no image tags or digests to merge"
             exit 1
           fi
           docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
@@ -264,17 +336,10 @@ jobs:
         run: |
           docker buildx imagetools inspect "$INSPECT_TAG"
 
-      - name: Ensure package is public
-        run: |
-          gh api -X PATCH /user/packages/container/winnow \
-            -f visibility=public || true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   build-cpu:
     name: Build CPU (amd64 + arm64)
     runs-on: ubuntu-latest
-    needs: release
+    needs: [source, quality, release]
     permissions:
       contents: read
       packages: write
@@ -290,6 +355,9 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
@@ -306,12 +374,10 @@ jobs:
 
       - name: Determine CPU image tags
         id: cpu-tags
+        env:
+          INPUT_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          case "$GITHUB_REF" in
-            refs/tags/v*) INPUT_TAG="${GITHUB_REF#refs/tags/}" ;;
-            *) INPUT_TAG="" ;;
-          esac
+          IMAGE="$REGISTRY/$IMAGE_NAME"
           if [ -n "$INPUT_TAG" ]; then
             {
               echo "tags<<EOF"
@@ -324,14 +390,6 @@ jobs:
             echo "inspect_tag=${IMAGE}:dev-cpu" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Compute build version
-        id: version
-        run: |
-          case "$GITHUB_REF" in
-            refs/tags/v*) echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "value=dev" >> "$GITHUB_OUTPUT" ;;
-          esac
-
       - name: Build and push CPU image
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
@@ -340,7 +398,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             VARIANT=cpu
-            VERSION=${{ steps.version.outputs.value }}
+            VERSION=${{ needs.source.outputs.build_version }}
           cache-from: type=gha,scope=cpu
           cache-to: type=gha,mode=max,scope=cpu
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -353,17 +411,10 @@ jobs:
         run: |
           docker buildx imagetools inspect "$INSPECT_TAG"
 
-      - name: Ensure package is public
-        run: |
-          gh api -X PATCH /user/packages/container/winnow \
-            -f visibility=public || true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   build-rocm:
     name: Build ROCm / AMD GPU (amd64)
     runs-on: ubuntu-latest
-    needs: release
+    needs: [source, quality, release]
     permissions:
       contents: read
       packages: write
@@ -379,6 +430,9 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
@@ -392,12 +446,10 @@ jobs:
 
       - name: Determine ROCm image tags
         id: rocm-tags
+        env:
+          INPUT_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          case "$GITHUB_REF" in
-            refs/tags/v*) INPUT_TAG="${GITHUB_REF#refs/tags/}" ;;
-            *) INPUT_TAG="" ;;
-          esac
+          IMAGE="$REGISTRY/$IMAGE_NAME"
           if [ -n "$INPUT_TAG" ]; then
             {
               echo "tags<<EOF"
@@ -410,14 +462,6 @@ jobs:
             echo "inspect_tag=${IMAGE}:dev-rocm" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Compute build version
-        id: version
-        run: |
-          case "$GITHUB_REF" in
-            refs/tags/v*) echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "value=dev" >> "$GITHUB_OUTPUT" ;;
-          esac
-
       - name: Build and push ROCm image
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
@@ -426,7 +470,7 @@ jobs:
           platforms: linux/amd64
           build-args: |
             VARIANT=rocm
-            VERSION=${{ steps.version.outputs.value }}
+            VERSION=${{ needs.source.outputs.build_version }}
           cache-from: type=gha,scope=linux/amd64-rocm
           cache-to: type=gha,mode=max,scope=linux/amd64-rocm
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -439,17 +483,10 @@ jobs:
         run: |
           docker buildx imagetools inspect "$INSPECT_TAG"
 
-      - name: Ensure package is public
-        run: |
-          gh api -X PATCH /user/packages/container/winnow \
-            -f visibility=public || true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   build-intel:
     name: Build Intel GPU (amd64)
     runs-on: ubuntu-latest
-    needs: release
+    needs: [source, quality, release]
     permissions:
       contents: read
       packages: write
@@ -465,6 +502,9 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
@@ -478,12 +518,10 @@ jobs:
 
       - name: Determine Intel image tags
         id: intel-tags
+        env:
+          INPUT_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          case "$GITHUB_REF" in
-            refs/tags/v*) INPUT_TAG="${GITHUB_REF#refs/tags/}" ;;
-            *) INPUT_TAG="" ;;
-          esac
+          IMAGE="$REGISTRY/$IMAGE_NAME"
           if [ -n "$INPUT_TAG" ]; then
             {
               echo "tags<<EOF"
@@ -496,14 +534,6 @@ jobs:
             echo "inspect_tag=${IMAGE}:dev-intel" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Compute build version
-        id: version
-        run: |
-          case "$GITHUB_REF" in
-            refs/tags/v*) echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "value=dev" >> "$GITHUB_OUTPUT" ;;
-          esac
-
       - name: Build and push Intel image
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
@@ -512,7 +542,7 @@ jobs:
           platforms: linux/amd64
           build-args: |
             VARIANT=intel
-            VERSION=${{ steps.version.outputs.value }}
+            VERSION=${{ needs.source.outputs.build_version }}
           cache-from: type=gha,scope=linux/amd64-intel
           cache-to: type=gha,mode=max,scope=linux/amd64-intel
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -524,10 +554,3 @@ jobs:
           INSPECT_TAG: ${{ steps.intel-tags.outputs.inspect_tag }}
         run: |
           docker buildx imagetools inspect "$INSPECT_TAG"
-
-      - name: Ensure package is public
-        run: |
-          gh api -X PATCH /user/packages/container/winnow \
-            -f visibility=public || true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

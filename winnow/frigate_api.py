@@ -1,9 +1,12 @@
 """Frigate API helpers for querying face training state."""
 
 import logging
+import math
 import os
 
-import requests
+import requests  # noqa: F401 — shared transport seam patched by offline tests.
+
+from .http import request_same_origin
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +26,7 @@ def get_frigate_version() -> str | None:
     if not frigate_url:
         return None
     try:
-        resp = requests.get(f"{frigate_url}/api/version", timeout=5)
+        resp = request_same_origin("GET", f"{frigate_url}/api/version", origin=frigate_url, timeout=5)
         if resp.ok:
             return resp.text.strip().strip('"')
         return None
@@ -37,7 +40,7 @@ def _get_faces_data() -> dict | None:
     if not frigate_url:
         return None
     try:
-        resp = requests.get(f"{frigate_url}/api/faces", timeout=10)
+        resp = request_same_origin("GET", f"{frigate_url}/api/faces", origin=frigate_url, timeout=10)
         resp.raise_for_status()
         data = resp.json()
         if not isinstance(data, dict):
@@ -45,7 +48,7 @@ def _get_faces_data() -> dict | None:
             return None
         return data
     except Exception as e:
-        logger.warning("Could not query Frigate faces API: %s", e)
+        logger.warning("Could not query Frigate faces API: %s", type(e).__name__)
         return None
 
 
@@ -66,10 +69,10 @@ def get_all_frigate_person_files() -> dict[str, list[str]] | None:
     for name, files in data.items():
         if name == "train":
             continue
-        if isinstance(files, list):
-            result[name] = files
-        else:
-            logger.debug("Frigate API: skipping unexpected key %r (got %s, not list)", name, type(files).__name__)
+        if not isinstance(name, str) or not isinstance(files, list) or any(not isinstance(f, str) for f in files):
+            logger.debug("Frigate API: malformed face listing")
+            return None
+        result[name] = files
     return result
 
 
@@ -91,18 +94,17 @@ def get_frigate_person_files(person_name: str) -> list[str] | None:
     Returns None if the API is unreachable. Returns an empty list if the
     person exists but has no training images yet.
     """
-    data = _get_faces_data()
+    data = get_all_frigate_person_files()
     if data is None:
         return None
-    files = data.get(person_name)
-    if files is not None and not isinstance(files, list):
-        logger.debug("Frigate API: unexpected type for %r — got %s, not list", person_name, type(files).__name__)
-        return []
-    return files if files is not None else []
+    return data.get(person_name, [])
 
 
-def recognize_face(file_path: str) -> tuple[str | None, float] | None:
+def recognize_face(file_path: str, *, filename: str | None = None) -> tuple[str | None, float] | None:
     """Submit an image to Frigate's recognize endpoint.
+
+    filename overrides multipart metadata without changing the path read; by
+    default it remains the basename of file_path.
 
     Returns (face_name, score) where face_name is the best-matching person
     (may be "unknown" if below Frigate's confidence threshold) and score is
@@ -127,19 +129,28 @@ def recognize_face(file_path: str) -> tuple[str | None, float] | None:
         return None
     try:
         with open(file_path, "rb") as f:
-            resp = requests.post(
-                f"{frigate_url}/api/faces/recognize",
-                files={"file": (os.path.basename(file_path), f, "image/jpeg")},
+            resp = request_same_origin("POST",
+                f"{frigate_url}/api/faces/recognize", origin=frigate_url,
+                files={"file": (os.path.basename(file_path) if filename is None else filename, f, "image/jpeg")},
                 timeout=15,
             )
         if not resp.ok:
             return None
         data = resp.json()
-        if data.get("success") and "score" in data:
-            return (data.get("face_name"), round(float(data["score"]), 4))
+        if isinstance(data, dict) and data.get("success") and "score" in data:
+            name = data.get("face_name")
+            score = data["score"]
+            if (
+                (name is None or isinstance(name, str))
+                and isinstance(score, (int, float))
+                and not isinstance(score, bool)
+                and math.isfinite(score)
+                and 0 <= score <= 1
+            ):
+                return (name, round(float(score), 4))
         return None
     except Exception as e:
-        logger.debug("Frigate recognize failed for %s: %s", file_path, e)
+        logger.debug("Frigate recognize failed for %s: %s", file_path, type(e).__name__)
         return None
 
 
@@ -157,8 +168,8 @@ def delete_frigate_person_files(person_name: str, filenames: list[str]) -> bool:
     from urllib.parse import quote
     encoded_name = quote(person_name, safe="")
     try:
-        resp = requests.post(
-            f"{frigate_url}/api/faces/{encoded_name}/delete",
+        resp = request_same_origin("POST",
+            f"{frigate_url}/api/faces/{encoded_name}/delete", origin=frigate_url,
             json={"ids": filenames},
             timeout=10,
         )
@@ -173,5 +184,5 @@ def delete_frigate_person_files(person_name: str, filenames: list[str]) -> bool:
         logger.warning("Frigate delete returned %s for %s", resp.status_code, person_name)
         return False
     except Exception as e:
-        logger.warning("Failed to delete Frigate files for %s: %s", person_name, e)
+        logger.warning("Failed to delete Frigate files for %s: %s", person_name, type(e).__name__)
         return False

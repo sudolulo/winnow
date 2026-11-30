@@ -1,10 +1,13 @@
 # ── Base images ───────────────────────────────────────────────────────────────
-#   amd64 + gpu:   NVIDIA CUDA 12.8 + cuDNN on Ubuntu 24.04 (highest Ubuntu NVIDIA publishes)
+#   amd64 + gpu:   NVIDIA CUDA 12.9.2 + cuDNN on Ubuntu 24.04 (highest Ubuntu NVIDIA publishes)
 #   amd64 + rocm:  Ubuntu 26.04 (AMD GPU via ROCm — pass /dev/kfd and /dev/dri)
 #   amd64 + intel: Ubuntu 22.04 (Intel Arc / iGPU via OpenVINO — pass /dev/dri)
 #                  Note: intel stays on 22.04 — Intel's GPU repo only publishes for jammy
 #   amd64 + cpu:   Ubuntu 26.04 (CPU-only, ~2 GB smaller image)
-#   arm64:         Ubuntu 24.04 (CPU-only; no CUDA/ROCm wheels on ARM)
+#   arm64:         Ubuntu 24.04, VARIANT=cpu only (no CUDA/ROCm/OpenVINO wheels on ARM).
+#                  The arm64 gpu/rocm/intel aliases exist only so the platform guard
+#                  below can reject them with guidance. VARIANT defaults to gpu, so
+#                  ARM64 builds must pass --build-arg VARIANT=cpu.
 
 ARG VARIANT=gpu
 
@@ -17,13 +20,29 @@ FROM ubuntu:24.04 AS base-arm64-rocm
 FROM ubuntu:24.04 AS base-arm64-intel
 FROM ubuntu:24.04 AS base-arm64-cpu
 
-# ── Build stage ───────────────────────────────────────────────────────────────
-ARG TARGETARCH
+# ── Platform guard ────────────────────────────────────────────────────────────
+#   Common ancestor of the build and runtime stages. Rejects unsupported
+#   architecture/variant combinations before any package or driver step and
+#   never rewrites the requested variant. Supported: amd64 cpu|gpu|rocm|intel,
+#   arm64 cpu. (BuildKit may still resolve FROM/COPY references before this RUN.)
 
-FROM base-${TARGETARCH}-${VARIANT} AS build
+FROM base-${TARGETARCH}-${VARIANT} AS platform
+
+ARG TARGETARCH
+ARG VARIANT=gpu
+COPY scripts/docker/check-platform.sh /usr/local/lib/winnow/check-platform.sh
+RUN sh /usr/local/lib/winnow/check-platform.sh "$TARGETARCH" "$VARIANT"
+
+# ── Build stage ───────────────────────────────────────────────────────────────
+
+FROM platform AS build
 
 ARG VARIANT=gpu
 ENV DEBIAN_FRONTEND=noninteractive
+# Compile bytecode at install time (uv sync and the wheel install below): the
+# runtime venv is root-owned and read-only to the app user, so Python could
+# never cache it at import time.
+ENV UV_COMPILE_BYTECODE=1
 
 # All base images get Python 3.13 from the deadsnakes PPA (26.04 ships 3.14 natively;
 # 3.13 is used to keep dependencies tested and aligned). GNUPGHOME is isolated
@@ -42,32 +61,54 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
+# Locked third-party dependencies only (--no-install-project): winnow itself is
+# installed below from its built wheel, never editable from source.
+# gpu: insightface also pulls in the CPU onnxruntime, which shares files with
+# onnxruntime-gpu, so the locked, hash-checked GPU build is reinstalled last
+# (same lock, no new resolution) to make its files win.
 COPY pyproject.toml uv.lock ./
 RUN if [ "$VARIANT" = "cpu" ]; then \
-        uv sync --frozen --no-dev --extra cpu; \
+        uv sync --frozen --no-dev --no-install-project --extra cpu; \
     elif [ "$VARIANT" = "rocm" ]; then \
-        uv sync --frozen --no-dev --extra rocm; \
+        uv sync --frozen --no-dev --no-install-project --extra rocm; \
     elif [ "$VARIANT" = "intel" ]; then \
-        uv sync --frozen --no-dev --extra intel; \
+        uv sync --frozen --no-dev --no-install-project --extra intel; \
     elif [ "$VARIANT" = "gpu" ]; then \
-        uv sync --frozen --no-dev --extra gpu && \
-        ORT_GPU_VER=$(.venv/bin/python -c "import importlib.metadata; print(importlib.metadata.version('onnxruntime-gpu'))") && \
-        uv pip install --python .venv/bin/python --no-deps --reinstall "onnxruntime-gpu==$ORT_GPU_VER"; \
+        uv sync --frozen --no-dev --no-install-project --extra gpu && \
+        uv sync --frozen --no-dev --no-install-project --extra gpu --reinstall-package onnxruntime-gpu; \
     else \
         echo "Unknown VARIANT: '$VARIANT'. Must be one of: cpu, rocm, intel, gpu" >&2; \
         exit 1; \
     fi && \
     uv cache clean
 
-COPY winnow/ winnow/
+# Build backend: pyproject.toml declares an unpinned `hatchling`, so provision
+# the exact hash-pinned backend from build-constraints.txt (hash-checking mode
+# also rejects any unlisted transitive requirement) and build without isolation
+# against it. No resolver picks the latest hatchling.
+COPY build-constraints.txt ./
+RUN uv venv /opt/winnow-build-backend --python /usr/bin/python3.13 && \
+    uv pip install --python /opt/winnow-build-backend/bin/python --require-hashes -r build-constraints.txt && \
+    uv cache clean
+
+# Build the winnow wheel from a source tree outside /app and install it,
+# non-editable and without dependency resolution, into the frozen venv.
+COPY pyproject.toml LICENSE NOTICE NOTICES /src/winnow/
+COPY winnow/ /src/winnow/winnow/
+RUN uv build --wheel --no-build-isolation --offline \
+        --python /opt/winnow-build-backend/bin/python --out-dir /dist /src/winnow && \
+    uv pip install --python /app/.venv/bin/python --no-deps --offline /dist/winnow-*.whl && \
+    uv pip check --python /app/.venv/bin/python
+
 COPY entrypoint.sh scheduler.py ./
 RUN chmod +x /app/entrypoint.sh
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
-#   Starts fresh from the base image — excludes build tools (g++,
-#   python3.13-dev, gnupg, software-properties-common) not needed at runtime.
+#   Starts fresh from the (guarded) base image — excludes build tools (g++,
+#   python3.13-dev, gnupg, software-properties-common), the build backend and
+#   the source tree. winnow is imported from the venv's site-packages only.
 
-FROM base-${TARGETARCH}-${VARIANT} AS runtime
+FROM platform AS runtime
 
 ARG VARIANT=gpu
 ARG VERSION=dev
@@ -89,15 +130,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/python3.13 /usr/bin/python3
 
-# Copy app (with .venv) and uv from build stage
-COPY --from=build /app /app
+# Installed environment and launch scripts, root-owned and read-only to the
+# app user (no recursive chown of the venv).
+COPY --from=build /app/.venv /app/.venv
+COPY --from=build /app/entrypoint.sh /app/scheduler.py /app/
 COPY --from=build /usr/local/bin/uv /usr/local/bin/uv
+COPY scripts/smoke_artifact.py /app/scripts/smoke_artifact.py
 
-# NVIDIA: register pip-installed nvidia lib/ dirs with ldconfig so onnxruntime-gpu
-# and torch can find libcudnn, libcublas, etc. Skipped silently on other variants.
+# NVIDIA: register the pip-installed nvidia lib/ dirs with ldconfig so
+# onnxruntime-gpu finds libcudart, libcudnn, libcufft, etc. Fails the build if a
+# required directory is missing or ldconfig fails. Other variants skip it.
+COPY scripts/docker/register-nvidia-libs.sh /usr/local/lib/winnow/register-nvidia-libs.sh
 RUN if [ "$VARIANT" = "gpu" ]; then \
-        find /app/.venv/lib/python3.*/site-packages/nvidia -type d -name "lib" \
-            2>/dev/null > /etc/ld.so.conf.d/nvidia-pip.conf && ldconfig || true; \
+        sh /usr/local/lib/winnow/register-nvidia-libs.sh \
+            "$(/app/.venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
     fi
 # Intel: install GPU compute runtime so OpenVINO EP can target Intel Arc / iGPU.
 # onnxruntime-openvino bundles OpenVINO itself; only the userspace GPU driver
@@ -120,17 +166,17 @@ https://repositories.intel.com/graphics/ubuntu jammy flex" \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 
+# App user 568:568 owns only the writable paths: data, staged output, the legacy
+# CACHE_DIR location and the model cache (also the defaults for named volumes).
 RUN groupadd -g 568 apps && useradd -u 568 -g apps -m -s /bin/bash appuser \
-    && mkdir -p /models/.insightface \
-    && chown -R appuser:apps /app /models
+    && install -d -o 568 -g 568 /app/data /app/frigate_train /app/.if_cache /models /models/.insightface
 
 WORKDIR /app
 USER appuser
-# PYTHONPATH=/app makes the winnow package importable from the entry point script.
-# uv sync builds the wheel before winnow/ is COPY'd, so site-packages has only
-# the dist-info. Explicitly adding /app lets Python find winnow/__init__.py there.
-ENV INSIGHTFACE_HOME=/models/.insightface PYTHONPATH=/app
+ENV INSIGHTFACE_HOME=/models/.insightface
 
+# Local-only check of the runner's private status file (process identity,
+# fresh heartbeat, mode-appropriate phase); no service contact or model load.
 HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --retries=3 \
-    CMD sh -c 'if [ -f /tmp/winnow.pid ]; then kill -0 "$(cat /tmp/winnow.pid)"; fi'
+    CMD ["/app/.venv/bin/winnow-health"]
 ENTRYPOINT ["tini", "--", "/app/entrypoint.sh"]
