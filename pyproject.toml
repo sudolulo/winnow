@@ -39,6 +39,8 @@ cpu   = ["onnxruntime>=1.27.0"]
 
 [project.scripts]
 winnow = "winnow.cli:main"
+winnow-runner = "winnow.runner:main"
+winnow-health = "winnow.runner:health_main"
 
 [project.urls]
 Repository = "https://github.com/sudolulo/winnow"

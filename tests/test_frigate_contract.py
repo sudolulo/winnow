@@ -1,0 +1,84 @@
+"""Frigate v0.18.3 contract: https://github.com/blakeblackshear/frigate/blob/v0.18.3/frigate/api/classification.py"""
+
+import pytest
+import requests
+
+from winnow import frigate_api
+
+
+class Response:
+    status_code = 200
+    ok = True
+
+    def __init__(self, body):
+        self.body = body
+
+    def json(self):
+        return self.body
+
+    def raise_for_status(self):
+        pass
+
+
+@pytest.mark.parametrize("body", [{"Alice": 3}, {"Alice": ["good.webp", 2]}, {"Alice": None}])
+def test_malformed_listing_is_unavailable(monkeypatch, body):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    monkeypatch.setattr(frigate_api, "request_same_origin", lambda *a, **k: Response(body))
+    assert frigate_api.get_all_frigate_person_files() is None
+    assert frigate_api.get_frigate_person_files("Alice") is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"success": True, "score": float("nan")},
+        {"success": True, "score": True},
+        {"success": True, "score": -0.01},
+        {"success": True, "score": 1.01},
+        {"success": True, "score": 0.5, "face_name": []},
+    ],
+)
+def test_recognize_rejects_invalid_score_or_name(monkeypatch, tmp_path, body):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    monkeypatch.setattr(frigate_api, "request_same_origin", lambda *a, **k: Response(body))
+    crop = tmp_path / "crop.jpg"
+    crop.write_bytes(b"x")
+    assert frigate_api.recognize_face(str(crop)) is None
+
+
+@pytest.mark.parametrize("score", [0, 1])
+def test_recognize_accepts_boundary_scores(monkeypatch, tmp_path, score):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    monkeypatch.setattr(
+        frigate_api, "request_same_origin",
+        lambda *a, **k: Response({"success": True, "face_name": "Alice", "score": score}),
+    )
+    crop = tmp_path / "crop.jpg"
+    crop.write_bytes(b"x")
+    assert frigate_api.recognize_face(str(crop)) == ("Alice", float(score))
+
+
+def test_listing_http_error_log_does_not_expose_response_secrets(monkeypatch, caplog):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    response = requests.Response()
+    response.status_code = 500
+    response.url = "http://frigate.test/api/faces?token=querysentinel"
+    response._content = b"bodysentinel"
+    response.headers["X-Secret"] = "headersentinel"
+    monkeypatch.setattr(frigate_api, "request_same_origin", lambda *a, **k: response)
+    assert frigate_api.get_all_frigate_person_files() is None
+    assert "Could not query Frigate" in caplog.text
+    assert all(secret not in caplog.text for secret in ("querysentinel", "bodysentinel", "headersentinel"))
+
+
+def test_delete_posts_exact_ids(monkeypatch):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    calls = []
+    def request(*args, **kwargs):
+        calls.append((args, kwargs))
+        return Response({"success": True})
+    monkeypatch.setattr(frigate_api, "request_same_origin", request)
+    assert frigate_api.delete_frigate_person_files("A B", ["a.webp", "b.webp"])
+    assert len(calls) == 1
+    assert calls[0][0] == ("POST", "http://frigate.test/api/faces/A%20B/delete")
+    assert calls[0][1]["json"] == {"ids": ["a.webp", "b.webp"]}

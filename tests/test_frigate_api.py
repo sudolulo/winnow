@@ -1,5 +1,7 @@
 """Tests for Frigate API helpers (no network required)."""
 
+import os
+
 import pytest
 
 
@@ -15,6 +17,27 @@ class _FakeResponse:
 
     def json(self):
         return self._json_body
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_recognize_multipart_filename(tmp_path, monkeypatch, override):
+    from winnow import frigate_api
+
+    crop = tmp_path / "crop.jpg"
+    crop.write_bytes(b"crop")
+    sent = []
+
+    def post(url, *, files, timeout, allow_redirects):
+        filename, stream, content_type = files["file"]
+        sent.append((filename, stream.read(), content_type))
+        return _FakeResponse({"success": True, "face_name": "Alice", "score": 0.5})
+
+    monkeypatch.setattr(frigate_api.requests, "post", post)
+    with crop.open("rb") as held:
+        path = f"/proc/self/fd/{held.fileno()}" if override else os.fspath(crop)
+        kwargs = {"filename": "crop.jpg"} if override else {}
+        assert frigate_api.recognize_face(path, **kwargs) == ("Alice", 0.5)
+    assert sent == [("crop.jpg", b"crop", "image/jpeg")]
 
 
 @pytest.fixture(autouse=True)

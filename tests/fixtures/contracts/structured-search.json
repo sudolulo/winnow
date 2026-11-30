@@ -1,0 +1,27 @@
+{
+  "version": {"major": 3, "minor": 4, "patch": 2, "prerelease": null, "featureLevel": 2},
+  "page": {
+    "albums": {"total": 0, "count": 0, "items": [], "facets": []},
+    "assets": {
+      "total": 1, "count": 1, "facets": [], "nextPage": null,
+      "nextCursor": "eyJvZmZzZXQiOjJ9",
+      "items": [{
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "deviceAssetId": "synthetic-1", "deviceId": "synthetic-device",
+        "ownerId": "22222222-2222-4222-8222-222222222222",
+        "libraryId": null, "type": "IMAGE", "originalPath": "/synthetic/image.jpg",
+        "originalFileName": "image.jpg", "originalMimeType": "image/jpeg",
+        "thumbhash": null, "fileCreatedAt": "2026-01-01T00:00:00.000Z",
+        "fileModifiedAt": "2026-01-01T00:00:00.000Z",
+        "localDateTime": "2026-01-01T00:00:00.000Z",
+        "updatedAt": "2026-01-01T00:00:00.000Z", "createdAt": "2026-01-01T00:00:00.000Z",
+        "isFavorite": false, "isArchived": false, "isTrashed": false,
+        "visibility": "timeline", "duration": "0:00:00.00000",
+        "exifInfo": {"assetId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "exifImageWidth": 1200, "exifImageHeight": 800, "orientation": "1"},
+        "livePhotoVideoId": null, "people": [], "checksum": "c3ludGhldGlj",
+        "isOffline": false, "hasMetadata": true, "duplicateId": null,
+        "resized": true, "width": 1200, "height": 800, "isEdited": false
+      }]
+    }
+  }
+}

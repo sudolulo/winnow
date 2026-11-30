@@ -1,6 +1,6 @@
 """Smoke tests for configuration loading."""
 
-
+import pytest
 
 
 def test_config_loads_defaults(monkeypatch):
@@ -62,6 +62,29 @@ def test_config_env_overrides(monkeypatch):
     assert cfg.ENABLE_FACE_ALIGNMENT is False
     assert cfg.ENABLE_CACHE is True
 
+    _Config.reset()
+
+
+@pytest.mark.parametrize("name,default", [
+    ("MAX_MEDIA_BYTES", 67108864),
+    ("MAX_IMAGE_PIXELS", 40000000),
+    ("MAX_IMAGE_DIMENSION", 16384),
+])
+def test_media_limit_defaults_and_validation(monkeypatch, name, default):
+    from winnow.config import _Config
+
+    for key in ("MAX_MEDIA_BYTES", "MAX_IMAGE_PIXELS", "MAX_IMAGE_DIMENSION"):
+        monkeypatch.delenv(key, raising=False)
+    _Config.reset()
+    assert getattr(_Config(), name) == default
+    for raw in ("0", "-1", "1.5", "invalid", ""):
+        _Config.reset()
+        monkeypatch.setenv(name, raw)
+        with pytest.raises(ValueError, match=name):
+            getattr(_Config(), name)
+    _Config.reset()
+    monkeypatch.setenv(name, "17")
+    assert getattr(_Config(), name) == 17
     _Config.reset()
 
 

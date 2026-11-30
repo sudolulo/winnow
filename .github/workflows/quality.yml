@@ -1,0 +1,199 @@
+name: Quality gate
+
+# Reusable publication gate. Callers resolve their source once to an immutable
+# commit SHA and pass it here and to every later build/publish checkout. Nothing
+# in this workflow logs in to a registry, pushes, tags or changes visibility.
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+        description: "Immutable 40-hex commit SHA that the calling workflow publishes"
+      version:
+        type: string
+        required: false
+        default: ""
+        description: "Expected release version (without v); empty for dev builds"
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Lock, tests, lint and installed wheel smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout gated source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Verify checkout is the gated SHA
+        env:
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha input is not a 40-hex commit id"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] || { echo "::error::checked-out HEAD differs from the gated SHA"; exit 1; }
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Set up Python
+        run: uv python install 3.13
+
+      - name: Check lockfile is current (non-mutating)
+        run: uv lock --check
+
+      - name: Check version sources agree
+        id: versions
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          PYPROJECT_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          LOCK_VERSION=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "winnow"))')
+          if [ "$PYPROJECT_VERSION" != "$LOCK_VERSION" ]; then
+            echo "::error::pyproject.toml version $PYPROJECT_VERSION != uv.lock winnow version $LOCK_VERSION"
+            exit 1
+          fi
+          if [ -n "$EXPECTED_VERSION" ] && [ "$EXPECTED_VERSION" != "$PYPROJECT_VERSION" ]; then
+            echo "::error::release version $EXPECTED_VERSION != project version $PYPROJECT_VERSION"
+            exit 1
+          fi
+
+      - name: Install locked CPU dependencies
+        run: uv sync --frozen --extra cpu
+
+      - name: Provision the hash-pinned build backend
+        # Same route as the Dockerfile: build-constraints.txt provisions the exact
+        # Hatch backend in hash-checking mode. Done before pytest so the pinned
+        # wheels are in the uv cache for the offline real-wheel tests in
+        # tests/test_packaging.py (fixture built_wheel), which otherwise skip.
+        run: |
+          set -euo pipefail
+          uv venv --python 3.13 "$RUNNER_TEMP/build-backend"
+          uv pip install --python "$RUNNER_TEMP/build-backend/bin/python" --require-hashes -r build-constraints.txt
+
+      - name: Run tests (isolated, offline)
+        env:
+          PYTHON_DOTENV_DISABLED: "1"
+          IMMICH_URL: http://immich.test
+          FRIGATE_URL: http://frigate.test
+          API_KEY: placeholder-not-a-secret
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/pytest-scratch"
+          mkdir -p "$scratch/home" "$scratch/data" "$scratch/models"
+          # Resolve uv's cache before HOME/XDG_CACHE_HOME are overridden so the
+          # offline wheel tests see the cache the provisioning step filled.
+          uv_cache_dir="$(uv cache dir)"
+          report="$scratch/pytest-report.txt"
+          # Run from an empty directory so nothing is imported from the cwd.
+          cd "$(mktemp -d "$RUNNER_TEMP/pytest-cwd.XXXXXX")"
+          env -u OUTPUT_DIR -u CACHE_DIR \
+            HOME="$scratch/home" DATA_DIR="$scratch/data" \
+            INSIGHTFACE_HOME="$scratch/models" XDG_CACHE_HOME="$scratch/home/.cache" \
+            UV_CACHE_DIR="$uv_cache_dir" \
+            "$GITHUB_WORKSPACE/.venv/bin/pytest" -c "$GITHUB_WORKSPACE/pyproject.toml" --rootdir "$GITHUB_WORKSPACE" \
+            -p no:cacheprovider -q -rs "$GITHUB_WORKSPACE/tests" | tee "$report"
+          if grep -E '^SKIPPED .*test_packaging\.py' "$report"; then
+            echo "::error::tests/test_packaging.py tests were skipped; the pinned build backend must be available offline"
+            exit 1
+          fi
+
+      - name: Run Ruff
+        run: uv run --frozen ruff check .
+
+      - name: Build wheel from the gated source with the hash-pinned backend
+        # Uses the backend environment provisioned above; the build is not isolated.
+        run: |
+          set -euo pipefail
+          uv build --wheel --no-build-isolation --python "$RUNNER_TEMP/build-backend/bin/python" \
+            --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Install wheel into an isolated frozen CPU environment
+        run: |
+          set -euo pipefail
+          uv export --frozen --no-dev --extra cpu --no-emit-project --format requirements-txt \
+            -o "$RUNNER_TEMP/runtime-requirements.txt"
+          uv venv --python 3.13 "$RUNNER_TEMP/wheel-venv"
+          uv pip install --python "$RUNNER_TEMP/wheel-venv/bin/python" --require-hashes --no-deps \
+            -r "$RUNNER_TEMP/runtime-requirements.txt"
+          uv pip install --python "$RUNNER_TEMP/wheel-venv/bin/python" --no-deps "$RUNNER_TEMP"/dist/winnow-*.whl
+
+      - name: Installed wheel smoke (outside the checkout)
+        id: wheel-smoke
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/smoke-cwd"
+          cd "$RUNNER_TEMP/smoke-cwd"
+          env -u PYTHONPATH "$RUNNER_TEMP/wheel-venv/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_artifact.py" --variant cpu
+          INSTALLED=$(env -u PYTHONPATH "$RUNNER_TEMP/wheel-venv/bin/python" -c 'import winnow; print(winnow.__version__)')
+          if [ -n "$EXPECTED_VERSION" ] && [ "$INSTALLED" != "$EXPECTED_VERSION" ]; then
+            echo "::error::installed winnow.__version__ $INSTALLED != release version $EXPECTED_VERSION"
+            exit 1
+          fi
+
+  cpu-image:
+    name: Non-pushing CPU image runtime smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo rm -rf "/usr/local/share/boost" "$AGENT_TOOLSDIRECTORY"
+          docker system prune -af
+          df -h
+
+      - name: Checkout gated source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Verify checkout is the gated SHA
+        env:
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha input is not a 40-hex commit id"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] || { echo "::error::checked-out HEAD differs from the gated SHA"; exit 1; }
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+
+      - name: Build CPU image locally (not pushed)
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            VARIANT=cpu
+            VERSION=${{ inputs.version || 'dev' }}
+          cache-from: type=gha,scope=cpu
+          push: false
+          load: true
+          tags: winnow-quality:cpu-smoke
+
+      - name: Runtime artifact smoke (no network)
+        run: |
+          docker run --rm --network none --entrypoint /app/.venv/bin/python winnow-quality:cpu-smoke /app/scripts/smoke_artifact.py --variant cpu
+
+      - name: Runtime user is 568
+        run: |
+          set -euo pipefail
+          RUNTIME_UID=$(docker run --rm --network none --entrypoint id winnow-quality:cpu-smoke -u)
+          if [ "$RUNTIME_UID" != "568" ]; then
+            echo "::error::CPU image runs as uid $RUNTIME_UID, expected 568"
+            exit 1
+          fi

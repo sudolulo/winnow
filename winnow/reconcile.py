@@ -1,10 +1,11 @@
 """Frigate upload post-processing: reconciliation and asset enrichment."""
 
 import logging
-import time
 
 from .frigate_api import get_frigate_person_files
+from .http import wait_or_stop
 from .immich_api import fetch_face_data
+from .selection_errors import TargetEnrichmentError
 from .upload_tracker import record_frigate_files_batch
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,9 @@ def reconcile_frigate_mappings(
     # Check before the first sleep so a fast Frigate response returns immediately.
     for delay in (None, *_RECONCILE_POLL_DELAYS):
         if delay is not None:
-            time.sleep(delay)
+            # Legacy sleep without a stop scope; a stop wakes it and raises
+            # RunCancelled so no further reconciliation read starts.
+            wait_or_stop(delay)
         fresh = get_frigate_person_files(person_name)
         if fresh is None:
             logger.warning(
@@ -104,23 +107,16 @@ def enrich_asset_with_face_data(asset: dict, person: dict) -> dict:
 
     Returns the enriched asset dict (modifies in place and returns it).
     """
-    person_id = person["id"]
-    face_data = fetch_face_data(asset["id"], person_id=person_id)
+    asset_id = asset["id"]
+    person_id = person.get("id")
+    if person_id is None:
+        raise TargetEnrichmentError(asset_id, "", "target_unavailable")
+    if not isinstance(person_id, str) or not person_id.strip():
+        raise TargetEnrichmentError(asset_id, "", "target_malformed")
 
+    face_data = fetch_face_data(asset_id, person_id=person_id)
     if face_data is None:
-        logger.debug("No face data returned for %s in asset %s", person.get("name"), asset.get("id"))
-        # Clean any None entries from the people list (can come from Immich API)
-        if "people" in asset:
-            asset["people"] = [p for p in asset["people"] if p is not None]
-        return asset
-
-    # Skip zero-area bounding boxes (face detection failed or no face found)
-    if face_data.bbox == (0, 0, 0, 0):
-        logger.debug("Zero-area bounding box for %s in asset %s", person.get("name"), asset.get("id"))
-        # Clean any None entries from the people list (can come from Immich API)
-        if "people" in asset:
-            asset["people"] = [p for p in asset["people"] if p is not None]
-        return asset
+        raise TargetEnrichmentError(asset_id, person_id, "target_unavailable")
 
     face_info = {
         "boundingBoxX1": face_data.bbox[0],
@@ -129,7 +125,10 @@ def enrich_asset_with_face_data(asset: dict, person: dict) -> dict:
         "boundingBoxY2": face_data.bbox[3],
         "imageWidth": face_data.image_width,
         "imageHeight": face_data.image_height,
+        "confidence": face_data.confidence,
     }
+    if face_data.face_id is not None:
+        face_info["id"] = face_data.face_id
 
     # Inject into asset so process_face_mode can find it via asset["people"]
     asset["people"] = [{"id": person_id, "faces": [face_info]}]
