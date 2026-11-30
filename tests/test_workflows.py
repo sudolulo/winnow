@@ -1,12 +1,24 @@
-"""Static and behavioral checks for the publication quality gate (Task 11).
+"""Static and behavioral checks for the release / image publication workflows.
+
+Two contracts are pinned here:
+
+* Publication gate: every publishing job (GitHub Release, image pushes and
+  manifest merges) transitively needs the reusable quality gate
+  (quality.yml), which runs on the one immutable commit SHA that the
+  workflow's `source` job resolved and that every later checkout uses.
+* Protected-ref split: release.yml runs only on pushed protected v* tags and
+  builds the release images itself with copies of the docker-publish.yml
+  image jobs, which differ only in `needs:` so that no release image is pushed
+  unless the release job succeeds. docker-publish.yml runs only on the
+  protected dev branch. Neither has a reusable or manual entry point.
 
 The workflows are parsed with a small stdlib-only YAML-subset reader (no YAML
-dependency). Checks are expressed as functions returning problem lists so the
-tests can prove they are bypass-sensitive: each mutation test changes the
-parsed workflow (drops a needs edge, redirects a checkout ref, pushes before
-the CPU smoke, regenerates the lock, mutates visibility) and asserts the
-checker reports it. Shell snippets that resolve the release source and create
-tags run against a throwaway local git repository; nothing contacts a network.
+dependency). Gate checks are functions returning problem lists so the tests
+can prove they are bypass-sensitive: each mutation test changes the parsed
+workflow (drops a needs edge, redirects a checkout ref, pushes before the CPU
+smoke, regenerates the lock, mutates visibility) and asserts the checker
+reports it. Shell snippets run locally, the source-resolution ones against a
+throwaway git repository; nothing contacts a network.
 """
 
 from __future__ import annotations
@@ -14,6 +26,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -22,7 +35,6 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 QUALITY = "./.github/workflows/quality.yml"
-DOCKER_PUBLISH = "./.github/workflows/docker-publish.yml"
 
 # Action pins that existed before this slice; they must not drift.
 BASELINE_PINS = {
@@ -38,10 +50,32 @@ BASELINE_PINS = {
     "actions/github-script": "3a2844b7e9c422d3c10d287c895573f7108da1b3",
 }
 
-EXPECTED_PUBLISHERS = {
-    "docker-publish.yml": {"build", "merge", "build-cpu", "build-rocm", "build-intel"},
-    "release.yml": {"release", "build-images"},
+IMAGE_JOBS = ["build", "merge", "build-cpu", "build-rocm", "build-intel"]
+DOCKER_NEEDS = {
+    "build": ["source", "quality"],
+    "merge": ["source", "quality", "build"],
+    "build-cpu": ["source", "quality"],
+    "build-rocm": ["source", "quality"],
+    "build-intel": ["source", "quality"],
 }
+RELEASE_NEEDS = {
+    "build": ["source", "quality", "release"],
+    "merge": ["source", "quality", "release", "build"],
+    "build-cpu": ["source", "quality", "release"],
+    "build-rocm": ["source", "quality", "release"],
+    "build-intel": ["source", "quality", "release"],
+}
+
+EXPECTED_PUBLISHERS = {
+    "docker-publish.yml": set(IMAGE_JOBS),
+    "release.yml": {"release", *IMAGE_JOBS},
+}
+
+REGISTRY = "ghcr.io"
+IMAGE_NAME = "sudolulo/winnow"
+IMAGE = f"{REGISTRY}/{IMAGE_NAME}"
+
+needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 
 
 # --------------------------------------------------------------------------
@@ -254,7 +288,8 @@ def job_has_write_permission(job: dict) -> bool:
 def publishing_jobs(wf: dict) -> set[str]:
     found = set()
     for name, job in jobs_of(wf).items():
-        if job.get("uses") == DOCKER_PUBLISH or job_has_write_permission(job):
+        # Any reusable workflow other than the quality gate is treated as a publisher.
+        if (job.get("uses") and job.get("uses") != QUALITY) or job_has_write_permission(job):
             found.add(name)
         elif any(step_publishes(s) for s in steps_of(job)):
             found.add(name)
@@ -447,7 +482,12 @@ def hygiene_problems(wf: dict) -> list[str]:
     return problems
 
 
+
+# secret-scan.yml is deliberately not listed: it pins its own checkout commit and
+# runs Gitleaks from a digest-pinned container (`docker://...@sha256:`), which the
+# 40-hex action-pin hygiene rule above does not model.
 ALL_WORKFLOWS = ["test.yml", "lint.yml", "release.yml", "docker-publish.yml", "quality.yml"]
+PUBLICATION_WORKFLOWS = ["release.yml", "docker-publish.yml"]
 
 
 # --------------------------------------------------------------------------
@@ -501,7 +541,7 @@ def test_reader_agrees_with_pyyaml(name):
 
 
 # --------------------------------------------------------------------------
-# Real workflow checks
+# Real workflow checks: publication gate
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_PUBLISHERS))
@@ -518,18 +558,6 @@ def test_no_lock_regeneration_visibility_mutation_or_unpinned_actions(name):
     assert hygiene_problems(load(name)) == []
 
 
-def test_workflow_routes_present():
-    image = load("docker-publish.yml")
-    on = image["on"]
-    assert on["push"]["branches"] == ["dev"], "dev image route must exist (and is gated)"
-    call_inputs = on["workflow_call"]["inputs"]
-    assert {"sha", "tag", "version"} <= set(call_inputs)
-    release = load("release.yml")
-    assert release["on"]["push"]["tags"] == ["v*"]
-    assert "version" in release["on"]["workflow_dispatch"]["inputs"]
-    assert release["jobs"]["build-images"]["uses"] == DOCKER_PUBLISH
-
-
 def test_existing_pins_are_preserved():
     used = {}
     for name in ALL_WORKFLOWS:
@@ -542,22 +570,82 @@ def test_existing_pins_are_preserved():
         assert used.get(action) == {sha}, action
 
 
-def test_resolution_scripts_do_not_interpolate_expressions():
-    for wf, job, step_id in [
-        ("release.yml", "resolve", "source"),
-        ("release.yml", "release", "create-tag"),
-        ("docker-publish.yml", "source", "source"),
-        ("quality.yml", "checks", "versions"),
-    ]:
-        assert "${{" not in find_step(load(wf), job, step_id)["run"], (wf, step_id)
-
-
 @pytest.mark.parametrize("name", ["docker-publish.yml", "release.yml", "quality.yml"])
 def test_no_run_step_in_publication_workflows_interpolates_expressions(name):
-    # Expressions and step outputs reach shell only through `env:`; no allow-list is needed.
+    # Expressions and step outputs reach shell only through `env:`; no allow-list is
+    # needed (registry and image name come from the workflow env as $REGISTRY/$IMAGE_NAME).
     offenders = [(job, step.get("name")) for job, step in all_steps(load(name)) if "${{" in str(step.get("run", ""))]
     assert offenders == []
 
+
+# --------------------------------------------------------------------------
+# Real workflow checks: protected-ref split and duplicated image jobs
+# --------------------------------------------------------------------------
+
+def test_release_jobs_and_gate_ordering():
+    jobs = jobs_of(load("release.yml"))
+    assert set(jobs) == {"source", "quality", "release", *IMAGE_JOBS}
+    assert needs_of(jobs["source"]) == []
+    assert jobs["quality"]["uses"] == QUALITY
+    assert needs_of(jobs["release"]) == ["source", "quality"]
+
+
+@pytest.mark.parametrize("job", IMAGE_JOBS)
+def test_release_image_jobs_need_gate_and_release(job):
+    assert needs_of(jobs_of(load("release.yml"))[job]) == RELEASE_NEEDS[job]
+
+
+def test_docker_publish_jobs_and_needs():
+    jobs = jobs_of(load("docker-publish.yml"))
+    assert set(jobs) == {"source", "quality", *IMAGE_JOBS}
+    assert jobs["quality"]["uses"] == QUALITY
+    for job in IMAGE_JOBS:
+        assert needs_of(jobs[job]) == DOCKER_NEEDS[job], job
+
+
+@pytest.mark.parametrize("job", IMAGE_JOBS)
+def test_image_job_copies_aligned_ignoring_needs(job):
+    def body(name):
+        return {k: v for k, v in jobs_of(load(name))[job].items() if k != "needs"}
+
+    assert body("release.yml") == body("docker-publish.yml")
+
+
+def test_source_jobs_expose_the_same_outputs():
+    # The image job copies read needs.source.outputs.*; both source jobs must provide them.
+    release = jobs_of(load("release.yml"))["source"]["outputs"]
+    docker = jobs_of(load("docker-publish.yml"))["source"]["outputs"]
+    assert set(release) == set(docker) == {"sha", "tag", "version", "build_version"}
+
+
+def test_release_triggers_on_v_tags_only():
+    assert load("release.yml")["on"] == {"push": {"tags": ["v*"]}}
+
+
+def test_docker_publish_triggers_on_dev_branch_only():
+    on = load("docker-publish.yml")["on"]
+    assert set(on) == {"push"}
+    assert on["push"]["branches"] == ["dev"]
+    assert "tags" not in on["push"]
+
+
+@pytest.mark.parametrize("name", PUBLICATION_WORKFLOWS)
+def test_no_reusable_or_manual_entry_points(name):
+    code = "\n".join(_strip_comment(line) for line in (WORKFLOWS / name).read_text().splitlines())
+    for word in ("workflow_call", "workflow_dispatch", "inputs."):
+        assert word not in code
+
+
+def test_workflows_live_where_gitea_reads_them():
+    # Gitea reads only the FIRST of .gitea/workflows and .github/workflows that exists;
+    # a .gitea/workflows directory would silently stop every workflow in .github.
+    assert not (ROOT / ".gitea" / "workflows").exists()
+    assert (WORKFLOWS / "secret-scan.yml").is_file()
+
+
+# --------------------------------------------------------------------------
+# Real workflow checks: quality job internals
+# --------------------------------------------------------------------------
 
 # The steps of the quality `checks` job that must run, in order, before pytest so the
 # real-wheel tests in tests/test_packaging.py (fixture `built_wheel`: `uv pip install
@@ -616,21 +704,24 @@ def test_quality_pytest_runs_from_a_scratch_cwd_against_the_workspace():
         assert isolation in run
 
 
-def test_release_resolve_requires_source_on_main():
-    run = find_step(load("release.yml"), "resolve", "source")["run"]
+# --------------------------------------------------------------------------
+# Real workflow checks: release source and tags
+# --------------------------------------------------------------------------
+
+def test_release_source_requires_commit_on_main():
+    run = find_step(load("release.yml"), "source", "source")["run"]
     assert re.search(r'git merge-base --is-ancestor "\$SOURCE_SHA" refs/remotes/origin/main', run)
 
 
-def test_tag_creation_happens_only_after_gate_and_version_check():
-    release = load("release.yml")
-    jobs = jobs_of(release)
-    creators = [n for n, s in all_steps(release) if re.search(r"\bgit\s+tag\b", str(s.get("run", "")))]
-    assert creators == ["release"]
-    assert set(gate_jobs(release)) & ancestors(jobs, "release")
-    steps = steps_of(jobs["release"])
-    create = next(i for i, s in enumerate(steps) if s.get("id") == "create-tag")
-    publish = next(i for i, s in enumerate(steps) if step_publishes(s) and s.get("id") != "create-tag")
-    assert create < publish, "tag must be verified/created before the GitHub release is published"
+def test_no_workflow_creates_tags_and_release_reverifies_tag_first():
+    # Tags are pushed to protected refs by a maintainer; workflows only verify them.
+    for name in PUBLICATION_WORKFLOWS:
+        for job, step in all_steps(load(name)):
+            assert not re.search(r"\bgit\s+(tag|push)\b", str(step.get("run", ""))), (name, job)
+    steps = steps_of(jobs_of(load("release.yml"))["release"])
+    verify = next(i for i, s in enumerate(steps) if s.get("id") == "verify-tag")
+    publish = next(i for i, s in enumerate(steps) if step_publishes(s))
+    assert verify < publish, "tag must be re-verified before the GitHub release is published"
 
 
 # --------------------------------------------------------------------------
@@ -660,14 +751,15 @@ def test_removing_gate_edge_is_detected(name, job):
 
 @pytest.mark.parametrize("ref", ["${{ github.ref }}", "${{ inputs.tag }}", "${{ inputs.tag || github.ref }}",
                                  "${{ github.sha }}", "main", None])
-def test_redirecting_publication_checkout_is_detected(ref):
-    wf = load("docker-publish.yml")
+@pytest.mark.parametrize("name", sorted(EXPECTED_PUBLISHERS))
+def test_redirecting_publication_checkout_is_detected(name, ref):
+    wf = load(name)
     step = checkout_steps(jobs_of(wf)["build-cpu"])[0]
     if ref is None:
         step["with"].pop("ref")
     else:
         step["with"]["ref"] = ref
-    assert any("build-cpu: checkout ref" in p for p in gate_problems(wf, EXPECTED_PUBLISHERS["docker-publish.yml"]))
+    assert any("build-cpu: checkout ref" in p for p in gate_problems(wf, EXPECTED_PUBLISHERS[name]))
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_PUBLISHERS))
@@ -678,10 +770,12 @@ def test_redirecting_gate_source_is_detected(name):
     assert gate_problems(wf, EXPECTED_PUBLISHERS[name])
 
 
-def test_release_image_handoff_with_other_sha_is_detected():
+def test_reusable_publisher_with_other_sha_is_detected():
     wf = load("release.yml")
-    jobs_of(wf)["build-images"]["with"]["sha"] = "${{ github.sha }}"
-    assert any(p.startswith("build-images:") for p in gate_problems(wf, EXPECTED_PUBLISHERS["release.yml"]))
+    jobs_of(wf)["publish-elsewhere"] = {"needs": ["source", "quality"], "uses": "./.github/workflows/other.yml",
+                                        "with": {"sha": "${{ github.sha }}"}}
+    problems = gate_problems(wf, EXPECTED_PUBLISHERS["release.yml"])
+    assert any(p.startswith("publish-elsewhere:") for p in problems), problems
 
 
 def test_git_context_build_is_detected():
@@ -764,7 +858,7 @@ def test_quality_mutation_dropping_a_check_is_detected(key):
 ])
 def test_hygiene_mutations_are_detected(run):
     wf = load("release.yml")
-    jobs_of(wf)["resolve"]["steps"].append({"run": run})
+    jobs_of(wf)["source"]["steps"].append({"run": run})
     assert hygiene_problems(wf)
 
 
@@ -819,7 +913,7 @@ def test_unpinned_or_repinned_action_is_detected():
 
 
 # --------------------------------------------------------------------------
-# Behavioral: execute the resolution / tag scripts against a local git repo
+# Behavioral: execute workflow shell steps locally
 # --------------------------------------------------------------------------
 
 def find_step(wf: dict, job: str, step_id: str) -> dict:
@@ -827,6 +921,155 @@ def find_step(wf: dict, job: str, step_id: str) -> dict:
         if step.get("id") == step_id:
             return step
     raise AssertionError(f"step {step_id} not found in job {job}")
+
+
+def find_named_step(wf: dict, job: str, name: str) -> dict:
+    for step in steps_of(jobs_of(wf)[job]):
+        if step.get("name") == name:
+            return step
+    raise AssertionError(f"step {name!r} not found in job {job}")
+
+
+def _parse_output(text: str) -> dict:
+    """Parse a $GITHUB_OUTPUT file, including `key<<MARKER` multi-line values."""
+    result, lines, i = {}, text.splitlines(), 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r"^([A-Za-z_]+)<<(\S+)$", line)
+        if m:
+            key, marker, values = m.group(1), m.group(2), []
+            i += 1
+            while lines[i] != marker:
+                values.append(lines[i])
+                i += 1
+            result[key] = "\n".join(values)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            result[key] = value
+        i += 1
+    return result
+
+
+def run_script(script: str, *, cwd: Path, tmp: Path, env: dict | None = None) -> tuple[int, dict, str]:
+    out = tmp / "github_output"
+    out.write_text("")
+    full_env = {
+        "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+        "GITHUB_OUTPUT": str(out),
+        "REGISTRY": REGISTRY,
+        "IMAGE_NAME": IMAGE_NAME,
+        **(env or {}),
+    }
+    proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                          cwd=cwd, env=full_env, capture_output=True, text=True, timeout=60)
+    return proc.returncode, _parse_output(out.read_text()), proc.stdout + proc.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("tag", "version"),
+    [("v0.6.6", "0.6.6"), ("v10.20.30", "10.20.30"), ("v1.0.0-rc.1", "1.0.0-rc.1")],
+)
+def test_release_tag_resolution_accepts_versions(tag, version, tmp_path):
+    step = find_step(load("release.yml"), "source", "tag")
+    rc, out, log = run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env={"GITHUB_REF_NAME": tag})
+    assert rc == 0, log
+    assert out == {"TAG": tag, "VERSION": version}
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "tag",
+    ["v1.2", "vfoo", "1.2.3", "v1.2.3;id", "v1.2.3$(id)", "v1.2.3\nX=1", "v1.2.3+build", "v1.2.3-", ""],
+)
+def test_release_tag_resolution_rejects_unexpected_tags(tag, tmp_path):
+    step = find_step(load("release.yml"), "source", "tag")
+    rc, out, _ = run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env={"GITHUB_REF_NAME": tag})
+    assert rc != 0
+    assert out == {}
+
+
+@needs_bash
+def test_changelog_extraction_uses_version_from_env(tmp_path):
+    (tmp_path / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.2.3] - 2026-01-01\n\n- one\n\n## [1.2.2] - 2025-01-01\n\n- old\n"
+    )
+    step = find_step(load("release.yml"), "release", "changelog")
+    assert step["env"].get("VERSION") == "${{ needs.source.outputs.version }}"
+    rc, out, log = run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env={"VERSION": "1.2.3"})
+    assert rc == 0, log
+    assert out["NOTES"].strip() == "- one"
+    # A dot in the version must not act as a regex wildcard.
+    rc, out, log = run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env={"VERSION": "1x2x3"})
+    assert rc == 0, log
+    assert out["NOTES"] == ""
+
+
+def _fake_docker(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    log = tmp_path / "docker_args"
+    fake = bindir / "docker"
+    fake.write_text(f'#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done > "{log}"\n')
+    fake.chmod(0o755)
+    return log
+
+
+def _step_env(step, outputs):
+    env = {}
+    for key, value in step["env"].items():
+        m = re.fullmatch(r"\$\{\{\s*steps\.[A-Za-z0-9_-]+\.outputs\.([A-Za-z_]+)\s*\}\}", value)
+        assert m, f"unexpected env value {value!r}"
+        env[key] = outputs[m.group(1)]
+    return env
+
+
+@needs_bash
+@pytest.mark.parametrize("name", PUBLICATION_WORKFLOWS)
+@pytest.mark.parametrize(
+    ("source_tag", "want_tags", "want_inspect"),
+    [
+        ("v1.2.3", [f"{IMAGE}:latest", f"{IMAGE}:v1.2.3"], f"{IMAGE}:latest"),
+        ("", [f"{IMAGE}:dev"], f"{IMAGE}:dev"),
+    ],
+)
+def test_merge_passes_tags_as_separate_arguments(name, source_tag, want_tags, want_inspect, tmp_path):
+    log = _fake_docker(tmp_path)
+    wf = load(name)
+    tags_step = find_step(wf, "merge", "tags")
+    assert tags_step["env"] == {"INPUT_TAG": "${{ needs.source.outputs.tag }}"}
+    rc, outputs, out = run_script(tags_step["run"], cwd=tmp_path, tmp=tmp_path, env={"INPUT_TAG": source_tag})
+    assert rc == 0, out
+    assert outputs["inspect_tag"] == want_inspect
+
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    (digests / "aaa").write_text("")
+    (digests / "bbb").write_text("")
+    create = find_named_step(wf, "merge", "Create and push multi-arch manifest")
+    rc, _, out = run_script(create["run"], cwd=digests, tmp=tmp_path, env=_step_env(create, outputs))
+    assert rc == 0, out
+    want = ["buildx", "imagetools", "create"]
+    for tag in want_tags:
+        want += ["-t", tag]
+    want += [f"{IMAGE}@sha256:aaa", f"{IMAGE}@sha256:bbb"]
+    assert log.read_text().splitlines() == want
+
+    inspect = find_named_step(wf, "merge", "Inspect image")
+    rc, _, out = run_script(inspect["run"], cwd=tmp_path, tmp=tmp_path, env=_step_env(inspect, outputs))
+    assert rc == 0, out
+    assert log.read_text().splitlines() == ["buildx", "imagetools", "inspect", want_inspect]
+
+
+@needs_bash
+def test_merge_fails_without_digests(tmp_path):
+    _fake_docker(tmp_path)
+    create = find_named_step(load("release.yml"), "merge", "Create and push multi-arch manifest")
+    empty = tmp_path / "digests"
+    empty.mkdir()
+    rc, _, _ = run_script(create["run"], cwd=empty, tmp=tmp_path, env={"IMAGE_TAGS": f"{IMAGE}:latest"})
+    assert rc != 0
+    assert not (tmp_path / "docker_args").exists()
 
 
 def _git(cwd: Path, *args: str, env: dict) -> str:
@@ -881,101 +1124,69 @@ def repo(tmp_path):
 
 
 def run_step(repo, step: dict, extra_env: dict) -> tuple[int, dict, str]:
-    out = repo.tmp / "github_output"
-    out.write_text("")
-    env = dict(repo.env, GITHUB_OUTPUT=str(out), **extra_env)
-    proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
-                          cwd=repo.work, env=env, capture_output=True, text=True, timeout=60)
-    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
-    return proc.returncode, outputs, proc.stdout + proc.stderr
+    return run_script(step["run"], cwd=repo.work, tmp=repo.tmp, env={**repo.env, **extra_env})
 
 
 def _resolve(repo, **env):
-    step = find_step(load("release.yml"), "resolve", "source")
-    base = {"EVENT_NAME": "workflow_dispatch", "SOURCE_SHA": repo.c2, "REF_NAME": "main",
-            "REQUESTED_VERSION": "1.2.3"}
+    step = find_step(load("release.yml"), "source", "source")
+    base = {"SOURCE_SHA": repo.c2, "TAG": "v1.2.3", "VERSION": "1.2.3"}
     base.update(env)
     return run_step(repo, step, base)
 
 
-def test_release_resolve_dispatch_matching_versions(repo):
+def test_release_source_resolves_pushed_tag(repo):
+    repo.git("tag", "v1.2.3", repo.c2)
     rc, out, log = _resolve(repo)
     assert rc == 0, log
     assert out == {"sha": repo.c2, "tag": "v1.2.3", "version": "1.2.3"}
 
 
-@pytest.mark.parametrize("requested", ["1.2.4", "v1.2.3", "1.2.3;true", "1.2.3\n1.2.3", ""])
-def test_release_resolve_rejects_requested_version_mismatch(repo, requested):
-    rc, out, _ = _resolve(repo, REQUESTED_VERSION=requested)
-    assert rc != 0 and "sha" not in out
-
-
-def test_release_resolve_rejects_lock_version_mismatch(repo):
-    repo.write_versions("1.2.3", "1.2.2")
-    rc, out, log = _resolve(repo)
-    assert rc != 0 and "sha" not in out, log
-
-
-def test_release_resolve_rejects_pyproject_version_mismatch(repo):
-    repo.write_versions("1.2.2", "1.2.3")
-    rc, _, _ = _resolve(repo)
-    assert rc != 0
-
-
-def test_release_resolve_rejects_existing_tag_on_other_commit(repo):
-    repo.git("tag", "v1.2.3", repo.c1)
-    rc, out, log = _resolve(repo)
-    assert rc != 0 and "sha" not in out, log
-
-
-def test_release_resolve_accepts_existing_annotated_tag_on_same_commit(repo):
+def test_release_source_accepts_annotated_tag_on_same_commit(repo):
     repo.git("tag", "-a", "-m", "r", "v1.2.3", repo.c2)
     rc, out, log = _resolve(repo)
     assert rc == 0, log
     assert out["sha"] == repo.c2
 
 
-def test_release_resolve_rejects_head_differing_from_source(repo):
-    rc, _, _ = _resolve(repo, SOURCE_SHA=repo.c1)
-    assert rc != 0
+@pytest.mark.parametrize("case", ["lock_mismatch", "pyproject_mismatch", "tag_other_commit", "missing_tag",
+                                  "head_differs", "tag_version_disagree", "version_not_project"])
+def test_release_source_fails_closed(repo, case):
+    env = {}
+    tag, target = "v1.2.3", repo.c2
+    if case == "lock_mismatch":
+        repo.write_versions("1.2.3", "1.2.2")
+    elif case == "pyproject_mismatch":
+        repo.write_versions("1.2.2", "1.2.3")
+    elif case == "tag_other_commit":
+        target = repo.c1
+    elif case == "head_differs":
+        env["SOURCE_SHA"] = repo.c1
+    elif case == "tag_version_disagree":
+        env["VERSION"] = "1.2.4"
+    elif case == "version_not_project":
+        tag = "v1.2.4"
+        env.update(TAG=tag, VERSION="1.2.4")
+    if case != "missing_tag":
+        repo.git("tag", tag, target)
+    rc, out, log = _resolve(repo, **env)
+    assert rc != 0 and "sha" not in out, log
 
 
-def test_release_resolve_tag_push_route(repo):
-    repo.git("tag", "v1.2.3", repo.c2)
-    rc, out, log = _resolve(repo, EVENT_NAME="push", REF_NAME="v1.2.3", REQUESTED_VERSION="")
-    assert rc == 0, log
-    assert out == {"sha": repo.c2, "tag": "v1.2.3", "version": "1.2.3"}
-
-
-def test_release_resolve_tag_push_on_other_commit_fails(repo):
-    repo.git("tag", "v1.2.3", repo.c1)
-    rc, _, _ = _resolve(repo, EVENT_NAME="push", REF_NAME="v1.2.3", REQUESTED_VERSION="")
-    assert rc != 0
-
-
-def _side_commit(repo) -> str:
+def test_release_source_rejects_commit_not_on_main(repo):
     repo.git("checkout", "-q", "-b", "side", repo.c2)
     (repo.work / "side").write_text("off main")
     repo.git("add", ".")
     repo.git("commit", "-q", "-m", "side")
     sha = repo.git("rev-parse", "HEAD")
     repo.git("checkout", "-q", "--detach", sha)
-    return sha
-
-
-@pytest.mark.parametrize("event", ["workflow_dispatch", "push"])
-def test_release_resolve_rejects_source_not_on_main(repo, event):
-    sha = _side_commit(repo)
-    env = {"SOURCE_SHA": sha}
-    if event == "push":
-        repo.git("tag", "v1.2.3", sha)
-        env.update(EVENT_NAME="push", REF_NAME="v1.2.3", REQUESTED_VERSION="")
-    rc, out, log = _resolve(repo, **env)
+    repo.git("tag", "v1.2.3", sha)
+    rc, out, log = _resolve(repo, SOURCE_SHA=sha)
     assert rc != 0 and "sha" not in out, log
     assert "origin/main" in log
 
 
-def test_release_resolve_fetches_main_when_tracking_ref_is_absent(repo):
+def test_release_source_fetches_main_when_tracking_ref_is_absent(repo):
+    repo.git("tag", "v1.2.3", repo.c2)
     repo.git("update-ref", "-d", "refs/remotes/origin/main")
     rc, out, log = _resolve(repo)
     assert rc == 0, log
@@ -983,83 +1194,37 @@ def test_release_resolve_fetches_main_when_tracking_ref_is_absent(repo):
     assert repo.git("rev-parse", "refs/remotes/origin/main") == repo.c2
 
 
-def test_release_resolve_tag_push_version_mismatch_fails(repo):
-    repo.git("tag", "v1.2.4", repo.c2)
-    rc, _, _ = _resolve(repo, EVENT_NAME="push", REF_NAME="v1.2.4", REQUESTED_VERSION="")
-    assert rc != 0
-
-
-def _create_tag(repo, **env):
-    step = find_step(load("release.yml"), "release", "create-tag")
-    base = {"EVENT_NAME": "workflow_dispatch", "SOURCE_SHA": repo.c2, "TAG": "v1.2.3", "VERSION": "1.2.3"}
+def _verify_tag(repo, **env):
+    step = find_step(load("release.yml"), "release", "verify-tag")
+    base = {"SOURCE_SHA": repo.c2, "TAG": "v1.2.3", "VERSION": "1.2.3"}
     base.update(env)
     return run_step(repo, step, base)
 
 
-def _remote_tag(repo, tag="v1.2.3"):
-    proc = subprocess.run(["git", "--git-dir", str(repo.remote), "rev-parse", "-q", "--verify",
-                           f"refs/tags/{tag}^{{commit}}"], env=repo.env, capture_output=True, text=True, timeout=30)
-    return proc.stdout.strip() or None
-
-
-def test_create_tag_targets_verified_sha(repo):
-    # Branch moves after resolution: the tag must still target the gated SHA.
-    repo.git("checkout", "-q", "main")
-    (repo.work / "g").write_text("moved")
-    repo.git("add", ".")
-    repo.git("commit", "-q", "-m", "c3")
-    repo.git("push", "-q", "origin", "main")
-    repo.git("checkout", "-q", "--detach", repo.c2)
-    rc, _, log = _create_tag(repo)
-    assert rc == 0, log
-    assert _remote_tag(repo) == repo.c2
-
-
-def test_create_tag_fails_closed_on_version_mismatch_before_creating(repo):
-    repo.write_versions("1.2.3", "1.2.2")
-    rc, _, _ = _create_tag(repo)
-    assert rc != 0
-    assert _remote_tag(repo) is None
-
-
-def test_create_tag_rejects_tag_version_disagreement(repo):
-    rc, _, _ = _create_tag(repo, TAG="v1.2.4")
-    assert rc != 0
-    assert _remote_tag(repo, "v1.2.4") is None
-
-
-def test_create_tag_rejects_existing_tag_on_other_commit(repo):
-    repo.git("tag", "v1.2.3", repo.c1)
-    rc, _, _ = _create_tag(repo)
-    assert rc != 0
-    assert _remote_tag(repo) is None
-
-
-def test_create_tag_rejects_remote_tag_created_concurrently(repo):
-    subprocess.run(["git", "--git-dir", str(repo.remote), "tag", "v1.2.3", repo.c1], env=repo.env, check=True,
-                   timeout=30)
-    rc, _, _ = _create_tag(repo)
-    assert rc != 0
-    assert _remote_tag(repo) == repo.c1
-
-
-def test_create_tag_reuses_existing_same_commit_tag_without_push(repo):
+def test_verify_tag_accepts_tag_at_gated_sha(repo):
     repo.git("tag", "v1.2.3", repo.c2)
-    rc, _, log = _create_tag(repo)
+    rc, _, log = _verify_tag(repo)
     assert rc == 0, log
-    assert _remote_tag(repo) is None  # nothing pushed: tag already existed (pushed-tag route)
 
 
-def test_create_tag_push_route_requires_existing_tag(repo):
-    rc, _, _ = _create_tag(repo, EVENT_NAME="push")
-    assert rc != 0
-    assert _remote_tag(repo) is None
+@pytest.mark.parametrize("case", ["tag_other_commit", "missing_tag", "lock_mismatch", "tag_version_disagree"])
+def test_verify_tag_fails_closed(repo, case):
+    env = {}
+    if case == "tag_other_commit":
+        repo.git("tag", "v1.2.3", repo.c1)
+    elif case != "missing_tag":
+        repo.git("tag", "v1.2.3", repo.c2)
+    if case == "lock_mismatch":
+        repo.write_versions("1.2.3", "1.2.2")
+    if case == "tag_version_disagree":
+        env["TAG"] = "v1.2.4"
+    rc, _, log = _verify_tag(repo, **env)
+    assert rc != 0, log
 
 
 def _image_source(repo, **env):
     step = find_step(load("docker-publish.yml"), "source", "source")
-    base = {"INPUT_SHA": "", "INPUT_TAG": "", "INPUT_VERSION": "", "EVENT_SHA": repo.c2,
-            "EVENT_REF": "refs/heads/dev"}
+    base = {"EVENT_SHA": repo.c2, "EVENT_REF": "refs/heads/dev"}
     base.update(env)
     return run_step(repo, step, base)
 
@@ -1070,31 +1235,9 @@ def test_image_source_dev_route_pins_event_sha(repo):
     assert out == {"sha": repo.c2, "tag": "", "version": "", "build_version": "dev"}
 
 
-def test_image_source_rejects_other_branch_without_release_inputs(repo):
-    rc, out, _ = _image_source(repo, EVENT_REF="refs/heads/main")
-    assert rc != 0 and "sha" not in out
-
-
-def test_image_source_release_route_requires_tag_at_sha(repo):
-    repo.git("tag", "v1.2.3", repo.c2)
-    rc, out, log = _image_source(repo, INPUT_SHA=repo.c2, INPUT_TAG="v1.2.3", INPUT_VERSION="1.2.3",
-                                 EVENT_REF="refs/tags/v1.2.3")
-    assert rc == 0, log
-    assert out == {"sha": repo.c2, "tag": "v1.2.3", "version": "1.2.3", "build_version": "1.2.3"}
-
-
-@pytest.mark.parametrize("case", ["tag_other_commit", "no_sha", "short_sha", "tag_mismatch", "missing_tag"])
-def test_image_source_release_route_fails_closed(repo, case):
-    tag_target = repo.c1 if case == "tag_other_commit" else repo.c2
-    if case != "missing_tag":
-        repo.git("tag", "v1.2.3", tag_target)
-    env = {"INPUT_SHA": repo.c2, "INPUT_TAG": "v1.2.3", "INPUT_VERSION": "1.2.3", "EVENT_REF": "refs/heads/dev"}
-    if case == "no_sha":
-        env["INPUT_SHA"] = ""
-    if case == "short_sha":
-        env["INPUT_SHA"] = repo.c2[:12]
-    if case == "tag_mismatch":
-        env["INPUT_VERSION"] = "1.2.4"
+@pytest.mark.parametrize("env", [{"EVENT_REF": "refs/heads/main"}, {"EVENT_REF": "refs/tags/v1.2.3"},
+                                 {"EVENT_SHA": "abc123"}, {"EVENT_SHA": "0" * 40}])
+def test_image_source_fails_closed(repo, env):
     rc, out, _ = _image_source(repo, **env)
     assert rc != 0 and "sha" not in out
 
