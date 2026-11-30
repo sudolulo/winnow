@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (upgrade notes)
+
+- **Exit status is now truthful**: `winnow`, `python -m winnow` and run-once containers exit `0` (clean), `2` (failures plus useful work), `1` (failures without useful work, or a configuration/read error), `130` (Ctrl-C/SIGINT) or `143` (SIGTERM). Previously a run exited `0` even when uploads failed. Scheduled containers log a nonzero run and keep running. See "Exit status and dry run" in the README.
+- **`DRY_RUN=true` is a real read-only preview**: it never resets, merges, persists counts, stages, uploads or writes a log file, including when set only in `.env`, and never loads the face model.
+- **New container runner**: `entrypoint.sh` now execs `winnow-runner` (same `CRON_SCHEDULE` semantics: unset runs once, empty idles, otherwise scheduled). The next run is timed from the previous run's completion without catch-up; `docker stop` stops cooperatively. The healthcheck now uses `winnow-health` (live runner heartbeat) instead of a PID file. The bundled `compose.yml` sets `stop_grace_period: 60s`; add it to your own compose file. `TRACE_CROP_SIZE` is ignored while idling with an empty `CRON_SCHEDULE`. `python scheduler.py` remains as a shim.
+- **Image layout**: winnow is installed as a wheel; `/app` and the virtual environment are root-owned and read-only to UID 568, and only `/app/data`, `/app/frigate_train`, `/app/.if_cache` and `/models` are writable. With `OUTPUT_DIR` unset, `winnow.log` moves from `/app/winnow.log` to `/app/frigate_train/winnow.log`. ARM64 images are CPU-only and a non-CPU ARM64 build fails early.
+- **Embedding cache bypassed**: `ENABLE_CACHE` currently has no effect; embeddings are recomputed each run until a source-backed face-crop revision identity exists. Old cache files are left untouched.
+- **Tracker marks are scoped per service pair and Immich person ID**: existing tracker files are read as before, but older versions ignore the new scoped sections. Back up `DATA_DIR` before upgrading, and do not run old and new versions against the same `DATA_DIR` (see the README downgrade warning).
+- **Target-face failures are retryable, not rejections**: a failed target-face lookup is reported and retried on a later run instead of permanently rejecting the asset.
+
 ### Security
+
+- **Same-origin HTTP**: Immich and Frigate requests refuse cross-origin redirects and URLs with embedded credentials, and media downloads are size- and pixel-bounded.
+- **Publication gate**: image publication and releases now require a passing quality gate (locked tests, lint, wheel build and smoke, CPU image smoke) on the exact source commit.
 
 - **Locked dependencies with known vulnerabilities upgraded**: `certifi` 2026.5.20 -> 2026.10.23, `pillow` 12.2.0 -> 13.0.0 and `urllib3` 2.7.0 -> 2.8.0 in `uv.lock`, clearing one critical certifi advisory, five critical and several high pillow advisories, and a high urllib3 advisory reported by Trivy. The test suite passes on the new lock.
 

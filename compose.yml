@@ -1,5 +1,7 @@
 services:
   winnow:
+    # :latest is NVIDIA (amd64 only). On ARM64 use :cpu, the only ARM64 image;
+    # to build one locally pass --build-arg VARIANT=cpu (see README).
     image: ghcr.io/sudolulo/winnow:latest
     container_name: winnow
     environment:
@@ -25,18 +27,21 @@ services:
       # - MERGE_DUPLICATE_PEOPLE=true # Auto-merge Immich people with the same name (keeps most assets)
 
       # ── Image Quality ─────────────────────────────────────────────────────
-      # - MIN_FACE_WIDTH=50           # Minimum face width in pixels (default: 50)
+      # - MIN_FACE_WIDTH=90           # Minimum face width in pixels (default: 90)
       # - FACE_MARGIN=0.15            # Padding around face crop as fraction (default: 0.15)
       # - ENABLE_FACE_ALIGNMENT=true  # Align face before cropping (default: true)
       # - USE_FULL_RESOLUTION=true    # Use full-res images vs thumbnails (default: true)
+      # - MAX_MEDIA_BYTES=67108864    # Positive response byte cap (64 MiB)
+      # - MAX_IMAGE_PIXELS=40000000   # Positive image pixel cap
+      # - MAX_IMAGE_DIMENSION=16384   # Positive maximum width or height
       # - MIN_CONFIDENCE=0.7          # Minimum face detection confidence (default: 0.7)
-      # - BLUR_THRESHOLD=100.0        # Laplacian blur threshold; lower = accept more blur (default: 100.0)
-      # - MAX_AUTO_IMAGES=80          # Hard cap on auto-diversity selection (default: 5)
+      # - BLUR_THRESHOLD=120.0        # Laplacian blur threshold; lower = accept more blur (default: 120.0)
+      # - MAX_AUTO_IMAGES=5           # Hard cap on auto-diversity selection (default: 5)
 
       # ── Caching & Models ──────────────────────────────────────────────────
       # - FORCE_CPU=true              # Disable GPU, fall back to CPU
       # - OPENVINO_DEVICE=GPU         # Intel variant only: use Arc/iGPU instead of CPU (default: CPU)
-      # - ENABLE_CACHE=false          # Disable embedding cache (default: true)
+      # - ENABLE_CACHE=false          # Currently no effect: embedding cache is bypassed
       - DATA_DIR=/app/data
       - INSIGHTFACE_HOME=/models/.insightface
 
@@ -60,6 +65,8 @@ services:
       - /path/to/winnow/data:/app/data
       - /path/to/winnow/output:/app/frigate_train
     restart: unless-stopped
+    # Let an in-flight Immich/Frigate request (upload timeout 30 s) finish on docker stop.
+    stop_grace_period: 60s
 
     # ── GPU device passthrough ─────────────────────────────────────────────────
     # NVIDIA (default — requires nvidia-container-toolkit):

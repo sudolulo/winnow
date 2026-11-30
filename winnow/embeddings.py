@@ -242,26 +242,32 @@ def get_face_embedding(img_pil: Image.Image) -> np.ndarray | None:
 def get_embedding(
     img_pil: Image.Image,
     asset_id: str | None = None,
+    *,
+    cache_identity: str | None = None,
 ) -> np.ndarray | None:
     """Get embedding for a face image.
 
-    Checks disk cache first (if enabled and asset_id provided),
-    then falls back to local InsightFace computation.
+    The disk cache is used only when caching is enabled **and** a safe
+    ``cache_identity`` (from ``cache.embedding_identity``) is supplied; it then
+    reads/writes only that identity's versioned entry. Without an identity the
+    embedding is computed uncached and no cache object is constructed, so old
+    asset-only entries are never read, written or deleted. ``asset_id`` is kept
+    for call compatibility/diagnostics and is never a cache key.
     """
     from .config import Config
 
-    use_cache = Config.ENABLE_CACHE and asset_id is not None
+    use_cache = bool(Config.ENABLE_CACHE) and isinstance(cache_identity, str) and bool(cache_identity)
     cache = get_cache(Config.DATA_DIR) if use_cache else None
 
-    if cache:
-        cached = cache.get(asset_id, "insightface")
+    if cache is not None:
+        cached = cache.get_identity(cache_identity)
         if cached is not None:
             return cached
 
     emb = get_face_embedding(img_pil)
 
-    if emb is not None and cache:
-        cache.put(asset_id, emb, "insightface")
+    if emb is not None and cache is not None:
+        cache.put_identity(cache_identity, emb)
 
     return emb
 
@@ -283,6 +289,11 @@ def is_embedding_available(*, load: bool = False) -> bool:
     if load:
         return get_insightface_app() is not None
     return _is_module_available("insightface") and _is_module_available("onnxruntime")
+
+
+def is_embedding_loaded() -> bool:
+    """True only when the InsightFace singleton is already resident; never loads it."""
+    return _insightface_loaded and _insightface_app is not None
 
 
 def load_embedding_model() -> bool:

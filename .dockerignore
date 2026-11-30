@@ -1,9 +1,13 @@
 .git
 .env
+.cache
+**/__pycache__
+**/*.pyc
 __pycache__
 *.pyc
 .venv
 .if_cache
 frigate_train
+data
+models
 *.md
-
