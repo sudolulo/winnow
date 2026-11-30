@@ -1,6 +1,12 @@
 name: Publish Docker Image
 
 on:
+  # Direct trigger is the protected dev branch only (:dev images). Release
+  # images (:latest plus versioned tags) are built by the duplicated image
+  # jobs in release.yml so they stay gated on the quality gate and the release
+  # job succeeding; see the note at the top of release.yml. Both workflows
+  # resolve their source in a job named `source` with the same outputs, so the
+  # image job bodies stay identical.
   push:
     branches: ["dev"]
     paths-ignore:
@@ -12,20 +18,6 @@ on:
       - ".github/workflows/lint.yml"
       - ".github/dependabot.yml"
       - "uv.lock"
-  workflow_call:
-    inputs:
-      sha:
-        type: string
-        required: true
-        description: "Immutable commit SHA the release gated; every job builds exactly this commit"
-      tag:
-        type: string
-        required: false
-        description: "Release tag, e.g. v0.4.1 — triggers :latest + versioned image tags"
-      version:
-        type: string
-        required: false
-        description: "Version string without v prefix, e.g. 0.4.1"
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -51,42 +43,26 @@ jobs:
       - name: Checkout candidate source
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.sha || github.sha }}
-          fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Resolve source SHA once
         id: source
         env:
-          INPUT_SHA: ${{ inputs.sha }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_VERSION: ${{ inputs.version }}
           EVENT_SHA: ${{ github.sha }}
           EVENT_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
-          if [ -n "$INPUT_SHA$INPUT_TAG$INPUT_VERSION" ]; then
-            # Release route (workflow_call): build exactly the SHA the release gated.
-            [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "release route requires a 40-hex sha input"
-            if [ -z "$INPUT_TAG" ] || [ -z "$INPUT_VERSION" ]; then fail "release route requires tag and version inputs"; fi
-            [ "$INPUT_TAG" = "v$INPUT_VERSION" ] || fail "tag $INPUT_TAG does not match version $INPUT_VERSION"
-            TAG_SHA=$(git rev-parse -q --verify "refs/tags/$INPUT_TAG^{commit}") || fail "release tag $INPUT_TAG not found"
-            [ "$TAG_SHA" = "$INPUT_SHA" ] || fail "tag $INPUT_TAG points to $TAG_SHA, not $INPUT_SHA"
-            SHA="$INPUT_SHA"; TAG="$INPUT_TAG"; VERSION="$INPUT_VERSION"; BUILD_VERSION="$INPUT_VERSION"
-          elif [ "$EVENT_REF" = "refs/heads/dev" ]; then
-            # Dev route (push to dev): pin the pushed commit, never the moving branch.
-            [[ "$EVENT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "event sha is not a 40-hex commit id"
-            SHA="$EVENT_SHA"; TAG=""; VERSION=""; BUILD_VERSION="dev"
-          else
-            fail "image publication runs only from a dev push or the release workflow (ref $EVENT_REF)"
-          fi
-          [ "$(git rev-parse HEAD)" = "$SHA" ] || fail "checked-out HEAD differs from resolved SHA $SHA"
+          # Pin the pushed dev commit, never the moving branch.
+          [ "$EVENT_REF" = "refs/heads/dev" ] || fail "image publication runs only from a dev push (ref $EVENT_REF)"
+          [[ "$EVENT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "event sha is not a 40-hex commit id"
+          [ "$(git rev-parse HEAD)" = "$EVENT_SHA" ] || fail "checked-out HEAD differs from resolved SHA $EVENT_SHA"
           {
-            echo "sha=$SHA"
-            echo "tag=$TAG"
-            echo "version=$VERSION"
-            echo "build_version=$BUILD_VERSION"
+            echo "sha=$EVENT_SHA"
+            echo "tag="
+            echo "version="
+            echo "build_version=dev"
           } >> "$GITHUB_OUTPUT"
 
   quality:
@@ -101,8 +77,8 @@ jobs:
 
   build:
     name: Build (linux/amd64)
-    needs: [source, quality]
     runs-on: ubuntu-latest
+    needs: [source, quality]
     strategy:
       matrix:
         include:
@@ -200,26 +176,40 @@ jobs:
         run: |
           IMAGE="$REGISTRY/$IMAGE_NAME"
           if [ -n "$INPUT_TAG" ]; then
-            echo "tag_args=-t ${IMAGE}:latest -t ${IMAGE}:${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              printf '%s\n' "${IMAGE}:latest" "${IMAGE}:${INPUT_TAG}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
             echo "inspect_tag=${IMAGE}:latest" >> "$GITHUB_OUTPUT"
           else
-            echo "tag_args=-t ${IMAGE}:dev" >> "$GITHUB_OUTPUT"
+            echo "tags=${IMAGE}:dev" >> "$GITHUB_OUTPUT"
             echo "inspect_tag=${IMAGE}:dev" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create and push multi-arch manifest
         working-directory: /tmp/digests
         env:
-          TAG_ARGS: ${{ steps.tags.outputs.tag_args }}
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
-          # TAG_ARGS is "-t ref [-t ref]" built above from fixed tags; split on spaces.
-          read -r -a tag_args <<< "$TAG_ARGS"
+          # Step outputs arrive through env and become one argv entry each,
+          # so no tag or digest value is ever parsed as shell source.
+          tag_args=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              tag_args+=(-t "$tag")
+            fi
+          done <<< "$IMAGE_TAGS"
+          shopt -s nullglob
           sources=()
           for digest in *; do
             sources+=("$REGISTRY/$IMAGE_NAME@sha256:$digest")
           done
-          [ "${#sources[@]}" -gt 0 ] || { echo "::error::no image digests downloaded"; exit 1; }
+          if [ "${#tag_args[@]}" -eq 0 ] || [ "${#sources[@]}" -eq 0 ]; then
+            echo "::error::no image tags or digests to merge"
+            exit 1
+          fi
           docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
 
       - name: Inspect image
@@ -230,8 +220,8 @@ jobs:
 
   build-cpu:
     name: Build CPU (amd64 + arm64)
-    needs: [source, quality]
     runs-on: ubuntu-latest
+    needs: [source, quality]
     permissions:
       contents: read
       packages: write
@@ -305,8 +295,8 @@ jobs:
 
   build-rocm:
     name: Build ROCm / AMD GPU (amd64)
-    needs: [source, quality]
     runs-on: ubuntu-latest
+    needs: [source, quality]
     permissions:
       contents: read
       packages: write
@@ -377,8 +367,8 @@ jobs:
 
   build-intel:
     name: Build Intel GPU (amd64)
-    needs: [source, quality]
     runs-on: ubuntu-latest
+    needs: [source, quality]
     permissions:
       contents: read
       packages: write
