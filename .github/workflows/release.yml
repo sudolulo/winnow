@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release (e.g., 1.0.0)"
+        description: "Version to release (e.g., 1.0.0); must equal pyproject.toml and uv.lock"
         required: true
 
 concurrency:
@@ -14,27 +14,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  release:
-    name: Create GitHub Release
+  resolve:
+    name: Resolve release source and version
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
-      tag: ${{ steps.tag.outputs.TAG }}
-      version: ${{ steps.tag.outputs.VERSION }}
+      sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.source.outputs.tag }}
+      version: ${{ steps.source.outputs.version }}
     steps:
-      - name: Free up disk space
+      - name: Verify release branch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /opt/ghc
-          sudo rm -rf "/usr/local/share/boost"
-          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
-          echo "Disk space freed."
+          if [ "$REF_NAME" != "main" ]; then
+            echo "::error::Releases must be dispatched from main (current: $REF_NAME)"
+            exit 1
+          fi
 
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
@@ -42,46 +47,113 @@ jobs:
       - name: Set up Python
         run: uv python install 3.13
 
-      - name: Verify release branch
-        if: github.event_name == 'workflow_dispatch'
+      - name: Check lockfile is current (non-mutating)
+        run: uv lock --check
+
+      - name: Resolve immutable source, tag and version
+        id: source
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          REQUESTED_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.ref_name }}" != "main" ]; then
-            echo "::error::Releases must be dispatched from main (current: ${{ github.ref_name }})"
-            exit 1
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "source is not an immutable commit id"
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ] || fail "checked-out HEAD differs from $SOURCE_SHA"
+          # Releases (dispatched or tag-pushed) must come from main's history.
+          if ! git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null; then
+            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" || fail "cannot fetch origin/main"
           fi
-
-      - name: Ensure lockfile is current
-        run: uv lock
-
-      - name: Resolve tag name
-        id: tag
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "TAG=v${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "VERSION=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            echo "TAG=${TAG}" >> "$GITHUB_OUTPUT"
-            echo "VERSION=${TAG#v}" >> "$GITHUB_OUTPUT"
+          git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main \
+            || fail "source $SOURCE_SHA is not an ancestor of origin/main"
+          case "$EVENT_NAME" in
+            workflow_dispatch)
+              VERSION="$REQUESTED_VERSION"
+              TAG="v$VERSION"
+              ;;
+            push)
+              case "$REF_NAME" in v*) ;; *) fail "tag route requires a v* tag (got $REF_NAME)" ;; esac
+              TAG="$REF_NAME"
+              VERSION="${TAG#v}"
+              ;;
+            *) fail "unsupported release event $EVENT_NAME" ;;
+          esac
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)*[A-Za-z0-9.+-]*$ ]] || fail "invalid release version"
+          PYPROJECT_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          LOCK_VERSION=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "winnow"))')
+          [ "$VERSION" = "$PYPROJECT_VERSION" ] || fail "release version $VERSION != pyproject.toml version $PYPROJECT_VERSION"
+          [ "$VERSION" = "$LOCK_VERSION" ] || fail "release version $VERSION != uv.lock winnow version $LOCK_VERSION"
+          if TAG_SHA=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+            [ "$TAG_SHA" = "$SOURCE_SHA" ] || fail "existing tag $TAG points to $TAG_SHA, not $SOURCE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            fail "pushed tag $TAG is not present in the checkout"
           fi
+          {
+            echo "sha=$SOURCE_SHA"
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Create and push tag (workflow_dispatch only)
-        if: github.event_name == 'workflow_dispatch'
+  quality:
+    name: Quality gate
+    needs: resolve
+    uses: ./.github/workflows/quality.yml
+    with:
+      sha: ${{ needs.resolve.outputs.sha }}
+      version: ${{ needs.resolve.outputs.version }}
+    permissions:
+      contents: read
+
+  release:
+    name: Create GitHub Release
+    needs: [resolve, quality]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout gated source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Verify or create tag at the gated SHA
+        id: create-tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          TAG="${{ steps.tag.outputs.TAG }}"
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists, skipping creation."
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "source is not an immutable commit id"
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ] || fail "checked-out HEAD differs from $SOURCE_SHA"
+          [ "$TAG" = "v$VERSION" ] || fail "tag $TAG does not match version $VERSION"
+          PYPROJECT_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          LOCK_VERSION=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "winnow"))')
+          [ "$VERSION" = "$PYPROJECT_VERSION" ] || fail "release version $VERSION != pyproject.toml version $PYPROJECT_VERSION"
+          [ "$VERSION" = "$LOCK_VERSION" ] || fail "release version $VERSION != uv.lock winnow version $LOCK_VERSION"
+          if TAG_SHA=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+            [ "$TAG_SHA" = "$SOURCE_SHA" ] || fail "existing tag $TAG points to $TAG_SHA, not $SOURCE_SHA"
+            echo "Tag $TAG already points to $SOURCE_SHA; reusing it."
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag "$TAG" "$SOURCE_SHA"
+            # A non-forced push fails if the tag appeared remotely in the meantime.
+            git push origin "refs/tags/$TAG"
           else
-            git tag "$TAG"
-            git push origin "$TAG"
+            fail "tag $TAG is missing"
           fi
 
       - name: Extract changelog for this version
         id: changelog
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
-          VERSION="${{ steps.tag.outputs.VERSION }}"
           if [ ! -f CHANGELOG.md ]; then
             echo "⚠️ CHANGELOG.md not found, using empty notes."
             echo "NOTES=" >> "$GITHUB_OUTPUT"
@@ -102,7 +174,7 @@ jobs:
       - name: Create GitHub Release
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          RELEASE_TAG: ${{ steps.tag.outputs.TAG }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_NOTES: ${{ steps.changelog.outputs.NOTES }}
         with:
           script: |
@@ -130,11 +202,12 @@ jobs:
 
   build-images:
     name: Build and push Docker images
-    needs: release
+    needs: [resolve, quality, release]
     uses: ./.github/workflows/docker-publish.yml
     with:
-      tag: ${{ needs.release.outputs.tag }}
-      version: ${{ needs.release.outputs.version }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
     secrets: inherit
     permissions:
       packages: write

@@ -2,23 +2,12 @@
 set -e
 export PYTHONUNBUFFERED=1
 
-# CRON_SCHEDULE controls container lifetime:
-#   unset          — run once and exit
+# CRON_SCHEDULE controls container lifetime (decided by the runner):
+#   unset          — run once and exit with the run status
 #   empty string   — stay alive, run nothing (use: docker exec -it winnow winnow)
-#   cron expression — run immediately, then on schedule
-
-if [ "${CRON_SCHEDULE+isset}" = "isset" ] && [ -z "$CRON_SCHEDULE" ]; then
-    echo "▶ CRON_SCHEDULE is empty — manual mode. Use 'docker exec -it winnow winnow' to run."
-    exec sleep infinity
-fi
-
-echo "▶ Running on startup..."
-/app/.venv/bin/winnow
-
-if [ -n "${CRON_SCHEDULE:-}" ]; then
-    echo "▶ CRON_SCHEDULE set to: $CRON_SCHEDULE"
-    echo "▶ Switching to scheduled mode..."
-    exec /app/.venv/bin/python /app/scheduler.py
-else
-    echo "▶ No schedule set, exiting."
-fi
+#   cron expression — run immediately, then on schedule from each completion
+#
+# One process owns startup, manual and scheduled lifetimes so models stay
+# resident, a failed scheduled run does not stop later slots, and SIGTERM /
+# SIGINT reach the runner directly (exit 143 / 130 after a cooperative stop).
+exec /app/.venv/bin/winnow-runner

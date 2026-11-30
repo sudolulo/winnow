@@ -9,17 +9,20 @@ Selection pipeline:
 5. Cluster-aware selection (K-Medoids + FPS with hard example weighting)
 """
 
+import contextvars
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-import requests
 from PIL import Image
 
+from . import reconcile
 from .config import Config, get_headers
 from .embeddings import get_embedding, is_embedding_available
+from .http import check_stop
+from .media import MediaError, download_image
 from .quality import assess_quality
+from .selection_errors import SelectionReadError, TargetEnrichmentError
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +31,9 @@ logger = logging.getLogger(__name__)
 _POOL_CAP = 3000
 _POOL_SCALE = 20
 
-# Embedding batch size: bounds decoded thumbnails in memory.
-# At ~3-8 MB each, 32 images ≈ 100–250 MB peak — safe in a 4 GB container.
-_EMBEDDING_BATCH_SIZE = 32
+# Bound returned thumbnails, including completed future results, to two per batch.
+# Decoder intermediates, crops, arrays and model allocations are additional.
+_EMBEDDING_BATCH_SIZE = 2
 
 
 def select_diverse_assets(
@@ -41,39 +44,116 @@ def select_diverse_assets(
     person_id: str | None = None,
     progress_callback=None,
     fetch_fn=None,
+    *,
+    diagnostics: list[TargetEnrichmentError] | None = None,
 ) -> list:
     """
     Select diverse assets using cluster-aware FPS or time spread.
+
+    Every branch (under-limit, time spread, unavailable model, smart) first
+    enriches a deterministic, time-sorted candidate pool (capped at
+    ``_POOL_CAP``) with the exact target person's face data. Candidates whose
+    target data is missing/malformed/ambiguous, or whose target crop is
+    unavailable, are excluded from every branch and fallback and reported as
+    ``TargetEnrichmentError`` diagnostics.
 
     Args:
         assets: List of asset dicts from Immich API
         limit: Number to select, or "auto" for dynamic selection
         entity_name: Name of the person for logging
         selection_mode: 'smart' (embedding-based) or 'time' (time spread)
+        person_id: The exact target person; a missing ID is a per-asset
+                   target failure, never permission to use any face.
         progress_callback: Optional callback(current, total) for progress
         fetch_fn: Optional callable(asset_id) -> Image | None; defaults to
                   _fetch_thumbnail. Injected for testability.
+        diagnostics: Optional caller-owned list; per-asset target failures are
+                     appended to it. Without a list they are logged.
 
     Returns:
         List of selected assets
-    """
-    # Fast path: fewer assets than limit — sort for consistent ordering with other paths
-    if limit != "auto" and len(assets) <= limit:
-        return sorted(assets, key=lambda x: x.get("fileCreatedAt", ""))
 
-    # Sort by creation time
+    Raises:
+        SelectionReadError: every candidate failed target enrichment/cropping.
+    """
+    failures: list[TargetEnrichmentError] = []
+
+    def record(error: TargetEnrichmentError) -> None:
+        failures.append(error)
+        if diagnostics is not None:
+            diagnostics.append(error)
+        else:
+            logger.warning(
+                "%s: excluded asset %s (person %s): %s",
+                entity_name, error.asset_id, error.person_id, error.reason,
+            )
+
+    # Only known videos are excluded; absent or unknown metadata stays eligible.
+    assets = [asset for asset in assets if asset.get("type") != "VIDEO"]
+
+    # Deterministic time-sorted pool, capped before any target fetch.
     assets = sorted(assets, key=lambda x: x.get("fileCreatedAt", ""))
+    pool = _candidate_pool(assets, limit)
+
+    # Exact-target enrichment once per candidate, before any media fetch.
+    survivors = []
+    target = {"id": person_id}
+    for asset in pool:
+        try:
+            survivors.append(reconcile.enrich_asset_with_face_data(asset, target))
+        except TargetEnrichmentError as error:
+            record(error)
+        except Exception as error:
+            # Unexpected adapter failure: still a visible, bounded per-asset
+            # target failure. Exception text may contain URLs/credentials.
+            logger.debug("Target enrichment error for %s (%s)", asset.get("id"), type(error).__name__)
+            record(TargetEnrichmentError(str(asset.get("id")), person_id or "", "target_unavailable"))
+
+    if not survivors:
+        if failures:
+            raise SelectionReadError(list(failures))
+        return []
+
+    # Fast path: fewer survivors than limit (already time-sorted).
+    if limit != "auto" and len(survivors) <= limit:
+        return survivors
 
     if selection_mode != "smart" or not is_embedding_available():
         if selection_mode == "smart":
             logger.warning("InsightFace unavailable. Falling back to time spread.")
-        return _select_time_spread(assets, limit)
+        return _select_time_spread(survivors, limit)
 
+    crop_failures: list[TargetEnrichmentError] = []
     try:
-        return _select_by_embedding(assets, limit, person_id, progress_callback, fetch_fn=fetch_fn)
+        result = _select_by_embedding(
+            survivors, limit, person_id, progress_callback, fetch_fn=fetch_fn,
+            diagnostics=crop_failures,
+        )
+    except SelectionReadError:
+        for error in crop_failures:
+            record(error)
+        raise SelectionReadError(list(failures)) from None
+    except TargetEnrichmentError as error:
+        # Shared typed target errors are never downgraded to a generic
+        # smart-selection failure.
+        for crop_error in crop_failures:
+            record(crop_error)
+        if error not in crop_failures:
+            record(error)
+        raise
     except Exception as e:
-        logger.error("Smart Diversity failed: %s. Falling back to time spread.", e)
-        return _select_time_spread(assets, limit)
+        for error in crop_failures:
+            record(error)
+        logger.error("Smart Diversity failed: %s. Falling back to time spread.", type(e).__name__)
+        failed_ids = {error.asset_id for error in crop_failures}
+        remaining = [asset for asset in survivors if asset["id"] not in failed_ids]
+        if not remaining:
+            raise SelectionReadError(list(failures)) from None
+        return _select_time_spread(remaining, limit)
+
+    for error in crop_failures:
+        record(error)
+    return result
 
 
 # =============================================================================
@@ -81,13 +161,22 @@ def select_diverse_assets(
 # =============================================================================
 
 
+def _checked_fetch(fetch, asset_id: str):
+    """Worker entry: a queued submission never dispatches after a stop.
+
+    The resulting ``RunCancelled`` is re-raised by ``Future.result()`` and,
+    being a BaseException, is never handled as an ordinary fetch failure.
+    """
+    check_stop()
+    return fetch(asset_id)
+
+
 def _fetch_thumbnail(asset_id: str, timeout: int = 10) -> Image.Image | None:
     """Fetch thumbnail from Immich API."""
     try:
         url = f"{Config.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview&format=JPEG"
-        resp = requests.get(url, headers=get_headers(), timeout=timeout)
-        return Image.open(BytesIO(resp.content)) if resp.ok else None
-    except Exception:
+        return download_image(url, origin=Config.IMMICH_URL, headers=get_headers(), timeout=timeout)
+    except MediaError:
         return None
 
 
@@ -176,6 +265,7 @@ def _crop_face_from_thumbnail(
 
     # Skip if too small for meaningful embedding
     if crop.width < 30 or crop.height < 30:
+        crop.close()
         return None
 
     return crop
@@ -208,12 +298,24 @@ def _scale_bbox_to_thumbnail(
 # =============================================================================
 
 
+def _candidate_pool(assets: list, limit: int | str) -> list:
+    """Deterministic candidate pool, evenly subsampled in time, capped at _POOL_CAP."""
+    effective_limit = 30 if limit == "auto" else limit
+    pool_size = min(_POOL_CAP, max(effective_limit * _POOL_SCALE, len(assets)))
+    if len(assets) > pool_size:
+        indices = np.linspace(0, len(assets) - 1, pool_size, dtype=int)
+        return [assets[i] for i in indices]
+    return assets
+
+
 def _select_by_embedding(
     assets: list,
     limit: int | str,
     person_id: str | None = None,
     progress_callback=None,
     fetch_fn=None,
+    *,
+    diagnostics: list[TargetEnrichmentError] | None = None,
 ) -> list:
     """Select assets using embedding-based cluster-aware FPS.
 
@@ -223,21 +325,26 @@ def _select_by_embedding(
     3. Face crop extraction
     4. Embedding computation
     5. Cluster-aware selection with hard example weighting
-    """
-    effective_limit = 30 if limit == "auto" else limit
-    pool_size = min(_POOL_CAP, max(effective_limit * _POOL_SCALE, len(assets)))
 
-    # Subsample if needed (evenly distributed in time)
-    if len(assets) > pool_size:
-        indices = np.linspace(0, len(assets) - 1, pool_size, dtype=int)
-        candidates = [assets[i] for i in indices]
-    else:
-        candidates = assets
+    A candidate whose target crop is unavailable is never embedded as the
+    whole photo: it gets a ``target_crop_unavailable`` diagnostic (appended to
+    ``diagnostics`` or logged) and is excluded from the time-spread fallback.
+    If that leaves no fallback candidate, ``SelectionReadError`` is raised.
+    """
+    candidates = _candidate_pool(assets, limit)
+    crop_failures: list[TargetEnrichmentError] = []
+
+    def crop_unavailable(asset_id: str) -> None:
+        error = TargetEnrichmentError(asset_id, person_id or "", "target_crop_unavailable")
+        crop_failures.append(error)
+        if diagnostics is not None:
+            diagnostics.append(error)
+        else:
+            logger.warning("Excluded asset %s: %s", asset_id, error.reason)
 
     # --- Phases 1-4: Batched download → quality filter → crop → embed ---
-    # Process in bounded batches so at most _BATCH decoded images live in RAM
-    # at once. With 472 candidates each thumbnail is ~3-8 MB decoded; loading
-    # all at once easily exhausts a 4 GB container limit on CPU.
+    # Process in bounded batches of returned thumbnails. This is not a bound on
+    # decoder intermediates, crops, model allocations, or total process memory.
     # LIMITATION — thumbnail-resolution embeddings drive full-res crop selection:
     # diversity selection runs InsightFace on Immich preview thumbnails (~720p)
     # to avoid downloading full-res for every candidate, but the training crop
@@ -250,72 +357,124 @@ def _select_by_embedding(
     quality_filtered = 0
     processed = 0
 
-    for batch_start in range(0, len(candidates), _EMBEDDING_BATCH_SIZE):
-        batch = candidates[batch_start : batch_start + _EMBEDDING_BATCH_SIZE]
+    seen_ids = set()
 
-        # Download this batch concurrently
-        batch_images: dict[str, Image.Image] = {}
-        with ThreadPoolExecutor(max_workers=min(8, len(batch))) as pool:
-            futures = {pool.submit(_fetch, a["id"]): a for a in batch}
-            for future in as_completed(futures):
-                asset = futures[future]
+    def process_batch(batch):
+        # Keep all Future and image references local to this call so they are
+        # released before the next batch is dispatched, even for duplicate IDs.
+        nonlocal processed, quality_filtered
+        pending = []
+        future = img = face_crop = embed_img = None
+        check_stop()
+        try:
+            with ThreadPoolExecutor(max_workers=min(2, len(batch))) as pool:
+                for asset in batch:
+                    # Context variables do not reach executor threads: each
+                    # submission runs in its own fresh copy carrying the stop
+                    # token and checks it before the thumbnail dispatch.
+                    context = contextvars.copy_context()
+                    pending.append((asset, pool.submit(context.run, _checked_fetch, _fetch, asset["id"])))
+
+            while pending:
+                asset, future = pending[0]
+                processed += 1
+                if progress_callback:
+                    progress_callback(processed, len(candidates))
+                pending.pop(0)
                 try:
                     img = future.result()
-                    if img is not None:
-                        batch_images[asset["id"]] = img
                 except Exception as e:
-                    logger.debug("Failed to fetch thumbnail for %s: %s", asset["id"], e)
+                    # Future.result() attaches this batch frame to the stored
+                    # exception. Detach it before dropping the Future, otherwise
+                    # the cycle can retain the preceding image/crop until GC.
+                    e.__traceback__ = None
+                    # Exception text may contain request URLs or credentials.
+                    logger.debug("Failed to fetch thumbnail for %s (%s)", asset["id"], type(e).__name__)
+                    continue
+                if img is None:
                     continue
 
-        # Process each image; batch_images goes out of scope after this loop,
-        # bounding peak thumbnail memory to _BATCH images per iteration.
-        for asset in batch:
-            img = batch_images.get(asset["id"])
-            processed += 1
-            if progress_callback:
-                progress_callback(processed, len(candidates))
-            if img is None:
-                continue
+                face_crop = None
+                try:
+                    if asset["id"] in seen_ids:
+                        continue
+                    confidence = _get_face_confidence(asset, person_id=person_id)
+                    face_bbox = _get_face_bbox(asset, person_id=person_id)
+                    thumbnail_bbox = (
+                        _scale_bbox_to_thumbnail(face_bbox, img, asset, person_id)
+                        if face_bbox is not None else None
+                    )
+                    quality = assess_quality(
+                        img,
+                        face_bbox=thumbnail_bbox,
+                        confidence=confidence,
+                        blur_threshold=Config.BLUR_THRESHOLD,
+                        min_face_px=Config.MIN_FACE_WIDTH,
+                        min_confidence=Config.MIN_CONFIDENCE,
+                    )
+                    if not quality.passed:
+                        quality_filtered += 1
+                        logger.debug("Quality filtered %s: %s", asset["id"], quality.reason)
+                        continue
 
-            confidence = _get_face_confidence(asset, person_id=person_id)
+                    asset["quality_score"] = quality.blur_score
+                    face_crop = _crop_face_from_thumbnail(img, asset, person_id=person_id)
+                    if face_crop is None:
+                        # Never fall back to embedding the whole photo.
+                        seen_ids.add(asset["id"])
+                        crop_unavailable(asset["id"])
+                        continue
+                    embed_img = face_crop
+                    check_stop()  # no model work after a stop
+                    # No source-backed revision contract exists for runtime
+                    # media, so the disk cache is bypassed (computed uncached).
+                    emb = get_embedding(embed_img, asset_id=asset["id"], cache_identity=None)
+                    if emb is not None:
+                        if np.linalg.norm(emb) < 1e-6:
+                            logger.debug("Zero-norm embedding for asset %s, skipping", asset["id"])
+                            continue
+                        seen_ids.add(asset["id"])
+                        embeddings.append(emb)
+                        valid_candidates.append(asset)
+                        confidence_scores.append(confidence)
+                finally:
+                    if face_crop is not None and face_crop is not img:
+                        face_crop.close()
+                    img.close()
+                    img = face_crop = embed_img = None
+        finally:
+            # Executor shutdown waits for submitted work; reclaim every result
+            # not yet transferred to the processing loop, including on errors.
+            try:
+                for _, future in pending:
+                    try:
+                        img = future.result()
+                    except BaseException as e:
+                        # Only reclaiming here: the error already propagating
+                        # (including a stop) is the one reported.
+                        e.__traceback__ = None
+                        continue
+                    if img is not None:
+                        img.close()
+            finally:
+                # Closing PIL data is not enough: release Python references too,
+                # including when a propagated processing error owns this frame.
+                pending.clear()
+                future = img = face_crop = embed_img = None
 
-            face_bbox = _get_face_bbox(asset, person_id=person_id)
-            thumbnail_bbox = (
-                _scale_bbox_to_thumbnail(face_bbox, img, asset, person_id)
-                if face_bbox is not None else None
-            )
-            quality = assess_quality(
-                img,
-                face_bbox=thumbnail_bbox,
-                confidence=confidence,
-                blur_threshold=Config.BLUR_THRESHOLD,
-                min_face_px=Config.MIN_FACE_WIDTH,
-                min_confidence=Config.MIN_CONFIDENCE,
-            )
-            if not quality.passed:
-                quality_filtered += 1
-                logger.debug("Quality filtered %s: %s", asset["id"], quality.reason)
-                continue
-
-            asset["quality_score"] = quality.blur_score
-            face_crop = _crop_face_from_thumbnail(img, asset, person_id=person_id)
-            embed_img = face_crop if face_crop is not None else img
-
-            emb = get_embedding(embed_img, asset_id=asset["id"])
-            if emb is not None:
-                if np.linalg.norm(emb) < 1e-6:
-                    logger.debug("Zero-norm embedding for asset %s, skipping", asset["id"])
-                    continue
-                embeddings.append(emb)
-                valid_candidates.append(asset)
-                confidence_scores.append(confidence)
+    for batch_start in range(0, len(candidates), _EMBEDDING_BATCH_SIZE):
+        process_batch(candidates[batch_start : batch_start + _EMBEDDING_BATCH_SIZE])
 
     if quality_filtered > 0:
         logger.info("Quality filtering removed %s images.", quality_filtered)
 
     if not embeddings:
         logger.warning("No valid embeddings found. Falling back to time spread.")
-        return _select_time_spread(assets, limit)
+        failed_ids = {error.asset_id for error in crop_failures}
+        remaining = [asset for asset in assets if asset["id"] not in failed_ids]
+        if not remaining and crop_failures:
+            raise SelectionReadError(list(crop_failures))
+        return _select_time_spread(remaining, limit)
 
     if limit != "auto" and len(valid_candidates) < limit:
         logger.warning("Only %s valid embeddings. Returning all.", len(valid_candidates))

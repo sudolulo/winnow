@@ -1,0 +1,71 @@
+"""Channel boundaries use InsightFace's BGR convention without loading models."""
+
+import sys
+import types
+
+import numpy as np
+from PIL import Image
+
+from winnow import image_processing as processing
+
+
+def test_alignment_bgr_input_and_rgb_output(monkeypatch):
+    seen = []
+    module = types.ModuleType("insightface.utils.face_align")
+
+    def norm_crop(image, landmarks):
+        seen.append((image.copy(), landmarks.copy()))
+        return np.tile(image, (112, 56, 1))
+
+    module.norm_crop = norm_crop
+    monkeypatch.setitem(sys.modules, "insightface", types.ModuleType("insightface"))
+    monkeypatch.setitem(sys.modules, "insightface.utils", types.ModuleType("insightface.utils"))
+    monkeypatch.setitem(sys.modules, "insightface.utils.face_align", module)
+    image = Image.new("RGB", (2, 1))
+    image.putdata([(240, 10, 20), (30, 40, 220)])
+    landmarks = [[0, 0]] * 5
+    result = processing.align_face(image, landmarks)
+    assert seen[0][0].tolist() == [[[20, 10, 240], [220, 40, 30]]]
+    assert seen[0][1].tolist() == landmarks
+    assert result.size == (112, 112)
+    assert result.getpixel((0, 0)) == (240, 10, 20)
+    assert result.getpixel((1, 0)) == (30, 40, 220)
+    assert result.getpixel((111, 111)) == (30, 40, 220)
+
+
+def test_redetection_bgr_and_saved_rgb(monkeypatch, tmp_path):
+    pixels = []
+    saved = []
+    face = types.SimpleNamespace(bbox=[0, 0, 8, 8], kps=np.zeros((5, 2)))
+
+    class Detector:
+        def get(self, image):
+            pixels.append(image.copy())
+            return [face]
+
+    def align(image, landmarks):
+        return image.copy()
+
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", True)
+    monkeypatch.setattr(processing, "align_face", align)
+    monkeypatch.setattr(processing, "_save_jpeg", lambda image, path: saved.append(image.copy()))
+    image = Image.new("RGB", (8, 8), (240, 10, 20))
+    asset = {"id": "a", "people": [{"id": "p", "faces": [{
+        "boundingBoxX1": 1, "boundingBoxY1": 1, "boundingBoxX2": 7, "boundingBoxY2": 7,
+    }]}]}
+    assert processing.process_face_mode(image, asset, {"id": "p"}, str(tmp_path), 1, 1, Detector()) == (8, 8)
+    assert pixels[0][0, 0].tolist() == [20, 10, 240]
+    assert saved[0].getpixel((0, 0)) == (240, 10, 20)
+
+
+def test_fallback_margin_crop_unchanged(monkeypatch, tmp_path):
+    saved = []
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", False)
+    monkeypatch.setattr(processing.Config, "FACE_MARGIN", 0.15)
+    monkeypatch.setattr(processing, "_save_jpeg", lambda image, path: saved.append(image.copy()))
+    image = Image.new("RGB", (100, 100), (240, 10, 20))
+    asset = {"people": [{"id": "p", "faces": [{
+        "boundingBoxX1": 20, "boundingBoxY1": 20, "boundingBoxX2": 80, "boundingBoxY2": 80,
+    }]}]}
+    assert processing.process_face_mode(image, asset, {"id": "p"}, str(tmp_path), 1, 1) == (78, 78)
+    assert saved[0].getpixel((0, 0)) == (240, 10, 20)
