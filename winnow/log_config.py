@@ -10,6 +10,9 @@ from rich.logging import RichHandler
 # Shared console instance - must be the same as used by Progress bars
 console = Console()
 
+# Must match Config.OUTPUT_DIR's default.
+DEFAULT_OUTPUT_DIR = "./frigate_train"
+
 NOISY_LOGGERS = (
     "urllib3",
     "PIL",
@@ -19,8 +22,11 @@ NOISY_LOGGERS = (
 )
 
 
-def setup_logging(verbose: bool = False) -> logging.Logger:
-    """Configure logging with Rich console and file output."""
+def setup_logging(verbose: bool = False, *, file_output: bool = True) -> logging.Logger:
+    """Configure logging with Rich console and, unless disabled, file output.
+
+    ``file_output=False`` (dry run, trace) creates no directory or log file.
+    """
     level = logging.DEBUG if verbose else logging.INFO
 
     # Configure root logger; close existing handlers before replacing them
@@ -33,14 +39,32 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
     # Rich console handler - uses shared console to avoid breaking progress bars
     root.addHandler(RichHandler(rich_tracebacks=True, markup=True, console=console))
 
-    # File handler (always debug level) — log file respects OUTPUT_DIR if set
-    log_dir = os.environ.get("OUTPUT_DIR", ".")
-    os.makedirs(log_dir, exist_ok=True)
-    log_path = os.path.join(log_dir, "winnow.log")
-    file_handler = logging.FileHandler(log_path)
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
-    root.addHandler(file_handler)
+    # File handler (always debug level). OUTPUT_DIR wins when set; otherwise the
+    # working directory as before, then the default OUTPUT_DIR (the image's /app
+    # is read-only but /app/frigate_train is writable).
+    if file_output:
+        output_dir = os.environ.get("OUTPUT_DIR")
+        candidates = [output_dir] if output_dir else [".", DEFAULT_OUTPUT_DIR]
+        file_handler = None
+        error: OSError | None = None
+        for log_dir in candidates:
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+                file_handler = logging.FileHandler(os.path.join(log_dir, "winnow.log"))
+                break
+            except OSError as exc:
+                error = exc
+        if file_handler is None:
+            # An unwritable log location must not stop the run.
+            root.warning(
+                "Log file unavailable (%s); logging to the console only. "
+                "Set OUTPUT_DIR to a writable directory to keep winnow.log.",
+                type(error).__name__,
+            )
+        else:
+            file_handler.setLevel(logging.DEBUG)
+            file_handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+            root.addHandler(file_handler)
 
     # Silence noisy libraries
     for lib in NOISY_LOGGERS:

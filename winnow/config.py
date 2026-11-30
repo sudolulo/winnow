@@ -30,6 +30,19 @@ def _getenv_int(name: str, default: int) -> int:
     return _getenv_num(name, default, int)
 
 
+def _getenv_positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a positive integer") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def _getenv_float(name: str, default: float) -> float:
     return _getenv_num(name, default, float)
 
@@ -42,6 +55,15 @@ def _getenv_optional_float(name: str) -> float | None:
 def _getenv_optional_int(name: str) -> int | None:
     """Return int value of env var, or None if unset/empty. Warns and returns None on invalid."""
     return _getenv_num(name, None, int)
+
+
+def load_environment() -> None:
+    """Load a .env file into the process environment (existing variables win).
+
+    Called before any mode decision (DRY_RUN, AUTO_MODE, VERBOSE) so .env-only
+    settings behave the same as exported ones.
+    """
+    load_dotenv()
 
 
 def _getenv_bool(name: str, default: bool) -> bool:
@@ -90,6 +112,9 @@ class _Config:
 
     ENABLE_CACHE: bool
     DATA_DIR: str
+    MAX_MEDIA_BYTES: int
+    MAX_IMAGE_PIXELS: int
+    MAX_IMAGE_DIMENSION: int
 
     def __new__(cls) -> "_Config":
         if cls._instance is None:
@@ -121,8 +146,14 @@ class _Config:
 
     def _load(self) -> None:
         """Load configuration from environment and config file."""
-        load_dotenv()
+        load_environment()
         # Load from environment (highest priority)
+        max_media_bytes = _getenv_positive_int("MAX_MEDIA_BYTES", 67108864)
+        max_image_pixels = _getenv_positive_int("MAX_IMAGE_PIXELS", 40000000)
+        max_image_dimension = _getenv_positive_int("MAX_IMAGE_DIMENSION", 16384)
+        self.MAX_MEDIA_BYTES = max_media_bytes
+        self.MAX_IMAGE_PIXELS = max_image_pixels
+        self.MAX_IMAGE_DIMENSION = max_image_dimension
         self.IMMICH_URL = os.getenv("IMMICH_URL")
         self.API_KEY = os.getenv("API_KEY")
         self.OUTPUT_DIR = os.getenv("OUTPUT_DIR", "./frigate_train")

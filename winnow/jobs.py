@@ -2,6 +2,7 @@
 
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 
 from rich import print as rprint
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -10,11 +11,19 @@ from rich.table import Table
 
 from .config import Config, _getenv_bool, _getenv_int, _getenv_optional_int
 from .diversity import select_diverse_assets
-from .embeddings import is_embedding_available, load_embedding_model
-from .frigate_api import get_frigate_face_counts
-from .immich_api import fetch_all_assets, filter_recent_assets
+from .embeddings import is_embedding_available, is_embedding_loaded, load_embedding_model
+from .frigate_api import _get_frigate_url, get_frigate_face_counts
+from .http import check_stop
+from .identity import instance_key
+from .immich_api import (
+    discover_immich_capabilities,
+    fetch_all_assets,
+    fetch_tagged_asset_count,
+    filter_recent_assets,
+)
 from .log_config import console
-from .upload_tracker import filter_already_uploaded, get_person_summary, update_frigate_count
+from .selection_errors import SelectionReadError, TargetEnrichmentError
+from .upload_tracker import filter_already_uploaded, get_person_summary, update_frigate_counts
 
 logger = logging.getLogger(__name__)
 
@@ -93,13 +102,42 @@ def _resolve_strategy(strategy: str, has_embedding: bool) -> tuple[int | str, st
     return result
 
 
+def _embedding_for_selection(dry_run: bool) -> bool:
+    """Whether smart selection may run; a dry run never initializes the model.
+
+    A dry run reuses only an already-resident model. Otherwise it previews the
+    existing non-embedding (time-spread) fallback and says so.
+    """
+    if not dry_run:
+        return is_embedding_available()
+    if is_embedding_loaded():
+        return True
+    if is_embedding_available():
+        rprint(
+            "  [yellow]Dry run: smart preview unavailable because the face model is not"
+            " already loaded; previewing time-spread selection instead (no model download"
+            " or initialization).[/yellow]"
+        )
+    return False
+
+
 def _perform_selection(
-    assets: list, limit: int | str, name: str, selection_mode: str, person_id: str | None = None
+    assets: list,
+    limit: int | str,
+    name: str,
+    selection_mode: str,
+    person_id: str | None = None,
+    *,
+    diagnostics: list[TargetEnrichmentError] | None = None,
 ) -> list:
-    """Run diversity selection with progress display."""
+    """Run diversity selection with progress display.
+
+    Per-asset target failures are appended to the caller-owned ``diagnostics``.
+    """
     if selection_mode == "smart":
         rprint("\n[cyan]Using InsightFace (face embeddings) for diversity analysis...[/cyan]")
 
+        check_stop()  # no model load after a stop
         load_embedding_model()
 
         with Progress(
@@ -117,6 +155,7 @@ def _perform_selection(
                 selection_mode=selection_mode,
                 person_id=person_id,
                 progress_callback=lambda c, t: progress.update(task, completed=c, total=t),
+                diagnostics=diagnostics,
             )
 
         label = f"Auto-diversity selected {len(selected)}" if limit == "auto" else f"Selected {len(selected)}"
@@ -125,7 +164,9 @@ def _perform_selection(
 
     rprint(f"\n[cyan]Using time-spread selection for {limit} images...[/cyan]")
     with console.status(f"[bold]Selecting {limit} images evenly distributed over time...[/bold]"):
-        selected = select_diverse_assets(assets, limit, name, selection_mode="time", person_id=person_id)
+        selected = select_diverse_assets(
+            assets, limit, name, selection_mode="time", person_id=person_id, diagnostics=diagnostics,
+        )
     rprint(f"  [green]Selected {len(selected)} images using time spread.[/green]")
     return selected
 
@@ -137,32 +178,59 @@ def _build_job(
     selection_mode: str,
     quality_replacement: bool = False,
 ) -> dict | None:
-    """Select from pre-filtered assets and build a job dict. No terminal I/O."""
+    """Select from pre-filtered assets and build a job dict. No terminal I/O.
+
+    The job keeps its per-asset target failures in ``selection_diagnostics``.
+    Raises ``SelectionReadError`` when target failures leave nothing selected.
+    """
     if not assets:
         return None
     name = person["name"]
-    selected = _perform_selection(assets, limit, name, selection_mode, person_id=person["id"])
+    diagnostics: list[TargetEnrichmentError] = []
+    selected = _perform_selection(
+        assets, limit, name, selection_mode, person_id=person["id"], diagnostics=diagnostics,
+    )
     if not selected:
+        if diagnostics:
+            raise SelectionReadError(diagnostics)
         return None
     return {
         "person": person,
         "assets": selected,
         "limit": len(selected),
         "config": {"name": name, "quality_replacement": quality_replacement},
+        "selection_diagnostics": diagnostics,
     }
 
 
-def _configure_person(person: dict, people: list[dict]) -> dict | None:
+def _retain_failed_diagnostics(jobs: list[dict], failed: list[TargetEnrichmentError]) -> list[dict]:
+    """Keep all-failed people's diagnostics visible: attach to a surviving job or raise."""
+    if failed:
+        if not jobs:
+            raise SelectionReadError(failed)
+        jobs[0]["selection_diagnostics"][:0] = failed
+    return jobs
+
+
+def _report_selection_failure(name: str, error: SelectionReadError) -> None:
+    rprint(
+        f"  [red]No usable images for {name}: {len(error.diagnostics)} target"
+        " enrichment failure(s) (retryable, not rejected).[/red]"
+    )
+
+
+def _configure_person(person: dict, people: list[dict], *, dry_run: bool = False) -> dict | None:
     """Configure training for a single person. Returns job dict or None."""
     name = person["name"]
     console.print(f"\nSelected: [bold green]{name}[/bold green]")
 
     years = IntPrompt.ask("Filter images older than (years)", default=Config.YEARS_FILTER)
 
+    cutoff = datetime.now(timezone.utc) - timedelta(days=365 * years) if years else None
     console.print(f"Scanning for {name}...")
     with console.status("[bold green]Fetching assets...[/bold green]"):
-        all_assets, total_raw = fetch_all_assets(person)
-        recent_assets = filter_recent_assets(all_assets, years=years)
+        all_assets, total_raw = fetch_all_assets(person, cutoff=cutoff)
+        recent_assets = filter_recent_assets(all_assets, cutoff=cutoff)
 
     rprint(f"  Found [bold]{total_raw}[/bold] total, [bold]{len(recent_assets)}[/bold] in range ({years} years).")
 
@@ -171,7 +239,14 @@ def _configure_person(person: dict, people: list[dict]) -> dict | None:
     retry_rejected = Confirm.ask("Include previously rejected images?", default=retry_env)
 
     before_dedup = len(recent_assets)
-    new_asset_ids = set(filter_already_uploaded([a["id"] for a in recent_assets], retry_rejected=retry_rejected))
+    frigate_url = _get_frigate_url()
+    identity = (
+        {"instance": instance_key(Config.IMMICH_URL, frigate_url), "person_id": person["id"]}
+        if frigate_url else {}
+    )
+    new_asset_ids = set(filter_already_uploaded(
+        [a["id"] for a in recent_assets], retry_rejected=retry_rejected, person_name=name, **identity
+    ))
     recent_assets = [a for a in recent_assets if a["id"] in new_asset_ids]
     skipped = before_dedup - len(recent_assets)
     if skipped:
@@ -181,7 +256,7 @@ def _configure_person(person: dict, people: list[dict]) -> dict | None:
         rprint("  [dim]Skipping (0 new images after dedup).[/dim]")
         return None
 
-    has_embedding = is_embedding_available()
+    has_embedding = _embedding_for_selection(dry_run)
     rprint(f"\n[bold cyan]Select Training Strategy for {name}:[/bold cyan]")
     limit, selection_mode = _get_strategy_choice(has_embedding)
     if selection_mode == "skip":
@@ -203,11 +278,11 @@ def _valid_people(people: list[dict]) -> list[dict]:
     )
 
 
-def interactive_configure(people: list[dict]) -> list[dict]:
+def interactive_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
     """Interactive phase: select person(s), mode, and configure training strategy.
 
     Supports multi-person batch mode — after configuring one person,
-    prompts to add another.
+    prompts to add another. ``dry_run`` never initializes the face model.
     """
     valid_people = _valid_people(people)
 
@@ -216,6 +291,7 @@ def interactive_configure(people: list[dict]) -> list[dict]:
         return []
 
     jobs = []
+    failed: list[TargetEnrichmentError] = []
 
     while True:
         # Select person
@@ -227,8 +303,14 @@ def interactive_configure(people: list[dict]) -> list[dict]:
 
         p_choice = IntPrompt.ask("Enter Number", choices=[str(i) for i in range(1, len(valid_people) + 1)])
         person = valid_people[p_choice - 1]
+        check_stop()
 
-        job = _configure_person(person, valid_people)
+        try:
+            job = _configure_person(person, valid_people, dry_run=dry_run)
+        except SelectionReadError as error:
+            _report_selection_failure(person["name"], error)
+            failed.extend(error.diagnostics)
+            job = None
         if job:
             jobs.append(job)
 
@@ -236,11 +318,16 @@ def interactive_configure(people: list[dict]) -> list[dict]:
         if not Confirm.ask("\nAdd another person?", default=False):
             break
 
-    return jobs
+    return _retain_failed_diagnostics(jobs, failed)
 
 
-def auto_configure(people: list[dict]) -> list[dict]:
-    """Non-interactive: configure jobs for all named people automatically."""
+def auto_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
+    """Non-interactive: configure jobs for all named people automatically.
+
+    dry_run=True suppresses persisting the observed Frigate counts and never
+    initializes the face model (an already-loaded model is reused). The CLI
+    separately guards resets, merges, staging and uploads.
+    """
     valid_people = _valid_people(people)
 
     if not valid_people:
@@ -259,17 +346,25 @@ def auto_configure(people: list[dict]) -> list[dict]:
     min_face_count = Config.MIN_FACE_COUNT
 
     frigate_counts = get_frigate_face_counts()
-    # Persist each count to tracker so the last known value survives Frigate downtime
-    if frigate_counts is not None:
-        for pname, count in frigate_counts.items():
-            update_frigate_count(pname, count)
+    # Persist the observed counts in one tracker transaction so the last known
+    # value survives Frigate downtime. None (lookup unavailable) skips persistence.
+    if frigate_counts is not None and not dry_run:
+        update_frigate_counts(frigate_counts)
     upload_summary = get_person_summary()
     jobs = []
+    failed: list[TargetEnrichmentError] = []
     for person in valid_people:
+        check_stop()  # between people: no next person's reads or selection
         name = person["name"]
 
-        all_assets, total_raw = fetch_all_assets(person)
-        recent_assets = filter_recent_assets(all_assets, years=Config.YEARS_FILTER)
+        years = Config.YEARS_FILTER
+        cutoff = datetime.now(timezone.utc) - timedelta(days=365 * years) if years else None
+        capabilities = discover_immich_capabilities()
+        all_assets, total_raw = fetch_all_assets(person, cutoff=cutoff, capabilities=capabilities)
+        recent_assets = filter_recent_assets(all_assets, cutoff=cutoff)
+        eligibility_count = total_raw
+        if capabilities.structured_search and 0 < min_face_count > total_raw:
+            eligibility_count = fetch_tagged_asset_count(person)
 
         rprint(f"  {name}: {total_raw} total, {len(recent_assets)} recent")
 
@@ -278,8 +373,8 @@ def auto_configure(people: list[dict]) -> list[dict]:
         # issue on a mixed page don't shrink the count below the threshold.
         # Done here (after fetch) rather than upfront because Immich v2.7.5+
         # dropped assetCount from the /api/people response.
-        if min_face_count > 0 and total_raw < min_face_count:
-            rprint(f"  [dim]Skipping {name} ({total_raw} assets < MIN_FACE_COUNT={min_face_count}).[/dim]")
+        if min_face_count > 0 and eligibility_count < min_face_count:
+            rprint(f"  [dim]Skipping {name} ({eligibility_count} assets < MIN_FACE_COUNT={min_face_count}).[/dim]")
             continue
 
         # Enforce MAX_AUTO_IMAGES against the tracked file count only.
@@ -305,7 +400,7 @@ def auto_configure(people: list[dict]) -> list[dict]:
 
         quality_replacement = quality_replacement_only or Config.QUALITY_REPLACEMENT
 
-        has_embedding = is_embedding_available()
+        has_embedding = _embedding_for_selection(dry_run)
         limit, selection_mode = _resolve_strategy(strategy, has_embedding)
 
         # Cap selection to remaining capacity (no cap when replacement-only — executor
@@ -326,7 +421,14 @@ def auto_configure(people: list[dict]) -> list[dict]:
 
         retry_rejected = _getenv_bool("RETRY_REJECTED", False)
         before_dedup = len(recent_assets)
-        new_asset_ids = set(filter_already_uploaded([a["id"] for a in recent_assets], retry_rejected=retry_rejected))
+        frigate_url = _get_frigate_url()
+        identity = (
+            {"instance": instance_key(Config.IMMICH_URL, frigate_url), "person_id": person["id"]}
+            if frigate_url else {}
+        )
+        new_asset_ids = set(filter_already_uploaded(
+            [a["id"] for a in recent_assets], retry_rejected=retry_rejected, person_name=name, **identity
+        ))
         recent_assets = [a for a in recent_assets if a["id"] in new_asset_ids]
         skipped = before_dedup - len(recent_assets)
         if skipped:
@@ -336,7 +438,12 @@ def auto_configure(people: list[dict]) -> list[dict]:
             rprint(f"  [dim]Skipping {name} (0 new images after dedup).[/dim]")
             continue
 
-        job = _build_job(person, recent_assets, limit, selection_mode, quality_replacement=quality_replacement)
+        try:
+            job = _build_job(person, recent_assets, limit, selection_mode, quality_replacement=quality_replacement)
+        except SelectionReadError as error:
+            _report_selection_failure(name, error)
+            failed.extend(error.diagnostics)
+            continue
         if job is None:
             rprint(f"  [dim]Skipping {name} (0 images selected).[/dim]")
             continue
@@ -344,7 +451,7 @@ def auto_configure(people: list[dict]) -> list[dict]:
         rprint(f"  [green]Queued {job['limit']} images for {name}.[/green]")
         jobs.append(job)
 
-    return jobs
+    return _retain_failed_diagnostics(jobs, failed)
 
 
 def _show_preview(jobs: list[dict]) -> None:

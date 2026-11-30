@@ -1,0 +1,5 @@
+{
+  "request": {"page": 1, "size": 500},
+  "first": {"people": [{"id": "synthetic-0", "name": "Person", "isHidden": false}], "hasNextPage": true},
+  "last": {"people": [{"id": "synthetic-500", "name": "Hidden", "isHidden": true}], "hasNextPage": false}
+}
