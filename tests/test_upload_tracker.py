@@ -1,5 +1,6 @@
 """Tests for upload tracker — mark, filter, reset, and summary logic."""
 
+import builtins
 import fcntl
 import json
 import os
@@ -13,8 +14,444 @@ def isolated_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     from winnow.config import _Config
     _Config.reset()
+    from winnow import upload_tracker as ut
     yield tmp_path
+    while ut._lock_depth:
+        ut._release_lock()
+    ut._cache.clear()
+    ut._disk_bytes.clear()
+    ut._deferred.clear()
+    ut._dirty.clear()
+    ut._batch_writes.clear()
     _Config.reset()
+
+
+def test_batched_counts_save_once_and_preserve_fields(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    original = {"opaque": {"keep": True}, "eligibility_schema_version": 1,
+                "by_identity": {"instance": {"id": {"person_name": "Alice", "asset_ids": ["a"]}}},
+                "by_person": {"Alice": {"asset_ids": ["a"], "extra": 4}, "Bob": ["b"]}}
+    path.write_text(json.dumps(original))
+    saves = []
+    real_save = ut._save
+    def save(*args):
+        saves.append(args[0])
+        return real_save(*args)
+    monkeypatch.setattr(ut, "_save", save)
+    counts = {"Alice": 4, "Bob": 2, "Carol": 0}
+    ut.update_frigate_counts(counts)
+    assert len(saves) == 1
+    result = json.loads(path.read_text())
+    assert result["opaque"] == original["opaque"]
+    assert result["by_identity"] == original["by_identity"]
+    assert result["by_person"]["Alice"]["extra"] == 4
+    assert result["by_person"]["Bob"]["asset_ids"] == ["b"]
+    assert {n: result["by_person"][n]["frigate_count"] for n in counts} == counts
+    ut.update_frigate_counts(counts)
+    assert len(saves) == 1
+
+
+def test_count_updates_lock_replacement_and_reread_competing_write(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    real_replace = os.replace
+    probes = []
+
+    def checked_replace(src, dst):
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            try:
+                fd = os.open(ut._lock_path(), os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.write(write_fd, b"blocked")
+                else:
+                    os.write(write_fd, b"acquired")
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(write_fd)
+                os._exit(0)
+        os.close(write_fd)
+        try:
+            result = os.read(read_fd, 32)
+        finally:
+            os.close(read_fd)
+            _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert result == b"blocked"
+        probes.append(dst)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", checked_replace)
+    ut.update_frigate_counts({"Alice": 1})
+    # Simulate another cooperating process committing after the first call releases its lock.
+    fd = os.open(ut._lock_path(), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        external = json.loads(path.read_text())
+        external["by_person"]["External"] = {"frigate_count": 7, "extra": "keep"}
+        path.write_text(json.dumps(external))
+    finally:
+        os.close(fd)
+    ut.update_frigate_counts({"Alice": 2})
+    assert len(probes) == 2
+    result = json.loads(path.read_text())
+    assert result["by_person"]["Alice"]["frigate_count"] == 2
+    assert result["by_person"]["External"] == {"frigate_count": 7, "extra": "keep"}
+
+
+def test_count_mixed_update_preserves_sparse_entry_order_and_noop_bytes(isolated_cache):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    sparse = {"frigate_count": 3, "opaque": {"keep": [2, 1]}}
+    path.write_text(json.dumps({"by_person": {
+        "Sparse": sparse, "Changed": ["z", "a", "z"], "Tail": {"other": True},
+    }}))
+    counts = {"NewZ": 9, "Sparse": 3, "Changed": 4, "NewA": 1}
+    ut.update_frigate_counts(counts)
+    result = json.loads(path.read_text())
+    people = result["by_person"]
+    assert list(people) == ["Sparse", "Changed", "Tail", "NewZ", "NewA"]
+    assert people["Sparse"] == sparse
+    assert people["Changed"]["asset_ids"] == ["z", "a", "z"]
+    assert people["Changed"]["frigate_count"] == 4
+    assert people["NewZ"]["frigate_count"] == 9
+    assert people["NewA"]["frigate_count"] == 1
+    before = path.read_bytes()
+    ut.update_frigate_counts(counts)
+    assert path.read_bytes() == before
+
+
+def test_empty_count_map_skips_lock_and_corrupt_file_read(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    raw = b'{broken'
+    path.write_bytes(raw)
+    def unexpected(*args, **kwargs):
+        pytest.fail("empty count map must not acquire lock or read tracker")
+    monkeypatch.setattr(ut, "_acquire_lock", unexpected)
+    monkeypatch.setattr(ut, "_load", unexpected)
+    ut.update_frigate_counts({})
+    assert path.read_bytes() == raw
+
+
+def test_noop_count_wrapper_does_not_advance_batch_counter(isolated_cache):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.write_text('{"by_person":{"Alice":{"frigate_count":3}}}')
+    key = str(path)
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    try:
+        ut.update_frigate_count("Bob", 1)
+        assert ut._batch_writes[key] == 1
+        ut.update_frigate_count("Alice", 3)
+        ut.update_frigate_count("Bob", 1)
+        assert ut._batch_writes[key] == 1
+    finally:
+        ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+
+
+def test_count_read_and_immediate_write_failures_propagate(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.write_bytes(b'{broken')
+    with pytest.raises(ut.TrackerReadError):
+        ut.update_frigate_counts({"Alice": 4})
+    assert path.read_bytes() == b'{broken'
+    path.write_text('{}')
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        with pytest.raises(ut.TrackerWriteError):
+            ut.update_frigate_counts({"Alice": 4})
+    assert path.read_text() == '{}'
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_count_batch_failure_retains_dirty_counts_for_explicit_recovery(isolated_cache, monkeypatch, early):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.write_text('{}')
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    if early:
+        monkeypatch.setattr(ut, "_BATCH_FLUSH_EVERY", 1)
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        if early:
+            with pytest.raises(ut.TrackerWriteError):
+                ut.update_frigate_counts({"Alice": 4, "Bob": 2})
+        else:
+            ut.update_frigate_counts({"Alice": 4, "Bob": 2})
+            with pytest.raises(ut.TrackerWriteError):
+                ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    assert path.read_text() == '{}'
+    assert str(path) in ut._dirty & ut._deferred
+    assert ut._cache[str(path)]["by_person"]["Alice"]["frigate_count"] == 4
+    ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    ut._cache.clear()
+    assert {n: v["frigate_count"] for n, v in json.loads(path.read_text())["by_person"].items()} == {
+        "Alice": 4, "Bob": 2,
+    }
+
+
+@pytest.mark.parametrize("raw", [b'{broken', b'[]', b'{"by_person": []}', b'{"by_person": {"Alice": 7}}'])
+def test_invalid_tracker_preserves_exact_bytes(isolated_cache, raw):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.write_bytes(raw)
+    with pytest.raises(Exception) as exc:
+        ut.mark_uploaded("new", "Alice")
+    assert type(exc.value).__name__ == "TrackerReadError"
+    assert path.read_bytes() == raw
+
+
+def test_unreadable_tracker_preserves_bytes(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    raw = b'{"by_person": {}}'
+    path.write_bytes(raw)
+    original = builtins.open
+
+    def denied(file, *args, **kwargs):
+        if str(file) == str(path):
+            raise PermissionError("injected")
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", denied)
+    with pytest.raises(Exception) as exc:
+        ut.mark_uploaded("new", "Alice")
+    assert type(exc.value).__name__ == "TrackerReadError"
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("fault", ["replace", "file_fsync", "dir_fsync"])
+def test_failed_flush_retains_marks_across_reacquisition(isolated_cache, monkeypatch, fault):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    raw = b'{"by_person": {"Old": ["old"]}}'
+    path.write_bytes(raw)
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.mark_uploaded("new", "Alice")
+    real_replace, real_fsync = os.replace, os.fsync
+    calls = 0
+
+    def fail_replace(*args):
+        raise OSError("replace injected")
+
+    def fail_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == (1 if fault == "file_fsync" else 2):
+            raise OSError("fsync injected")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        if fault == "replace":
+            m.setattr(os, "replace", fail_replace)
+        else:
+            m.setattr(os, "fsync", fail_fsync)
+        with pytest.raises(Exception) as exc:
+            ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+        assert type(exc.value).__name__ == "TrackerWriteError"
+    assert ut._lock_depth == 0
+    if fault != "dir_fsync":
+        assert path.read_bytes() == raw
+    else:
+        assert "new" in path.read_text()
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    ut._cache.clear()  # simulate a fresh process after durable recovery
+    assert ut.load_uploaded_ids() == {"old", "new"}
+    assert os.replace is real_replace
+
+
+def test_direct_flush_retry_holds_lock_during_replacement(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.mark_uploaded("pending", "Alice")
+    with monkeypatch.context() as m:
+        def fail_replace(*args):
+            raise OSError("injected")
+
+        m.setattr(os, "replace", fail_replace)
+        with pytest.raises(ut.TrackerWriteError):
+            ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    assert ut._lock_depth == 0
+
+    real_replace = os.replace
+    replacements = []
+
+    def checked_replace(src, dst):
+        fd = os.open(ut._lock_path(), os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        replacements.append(dst)
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", checked_replace)
+        ut.flush_batch(ut.UPLOAD_TRACKER_FILE)  # no intervening begin_batch
+    assert len(replacements) == 1
+    assert ut._lock_depth == 0
+    ut._cache.clear()
+    assert ut.load_uploaded_ids() == {"pending"}
+
+
+@pytest.mark.parametrize("filename,flat_key,mark,load", [
+    ("UPLOAD_TRACKER_FILE", "uploaded_asset_ids", "mark_uploaded", "load_uploaded_ids"),
+    ("REJECT_TRACKER_FILE", "rejected_asset_ids", "mark_rejected", "load_rejected_ids"),
+])
+def test_legacy_shapes_and_unknown_fields_survive_mark_and_reload(
+    isolated_cache, filename, flat_key, mark, load,
+):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / getattr(ut, filename)
+    root_extra = {"nested": [1, {"keep": True}]}
+    person_extra = {"opaque": ["keep", 42]}
+    original = {
+        flat_key: ["flat-id"],
+        "unknown_root": root_extra,
+        "by_person": {
+            "Alice": ["old-list-id"],
+            "Bob": {"asset_ids": ["bob-id"], "unknown_person": person_extra},
+        },
+    }
+    path.write_text(json.dumps(original))
+    getattr(ut, mark)("new-list-id", "Alice")
+    getattr(ut, mark)("new-bob-id", "Bob")
+    ut._cache.clear()
+    assert getattr(ut, load)() == {
+        "flat-id", "old-list-id", "bob-id", "new-list-id", "new-bob-id",
+    }
+    persisted = json.loads(path.read_text())
+    assert persisted[flat_key] == ["flat-id"]
+    assert persisted["unknown_root"] == root_extra
+    assert persisted["by_person"]["Bob"]["unknown_person"] == person_extra
+    assert set(persisted["by_person"]["Alice"]["asset_ids"]) == {"old-list-id", "new-list-id"}
+
+
+def test_begin_batch_failed_recovery_does_not_discard_state(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.mark_uploaded("new", "Alice")
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        with pytest.raises(Exception):
+            ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+        with pytest.raises(Exception):
+            ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    assert ut._lock_depth == 0
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    ut._cache.clear()
+    assert ut.load_uploaded_ids() == {"new"}
+
+
+def test_dirty_recovery_refuses_concurrent_commit(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    ut.mark_uploaded("old", "Alice")
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.mark_uploaded("pending", "Alice")
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        with pytest.raises(ut.TrackerWriteError):
+            ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    baseline = path.read_bytes()
+    concurrent = b'{"by_person":{"Bob":["concurrent"]}}'
+    path.write_bytes(concurrent)  # another cooperating writer after lock release
+    for retry in (ut.begin_batch, ut.flush_batch):
+        with pytest.raises(ut.TrackerWriteError, match="changed"):
+            retry(ut.UPLOAD_TRACKER_FILE)
+        assert path.read_bytes() == concurrent
+        assert ut._lock_depth == 0
+        assert "pending" in ut._cache[str(path)]["by_person"]["Alice"]["asset_ids"]
+        assert str(path) in ut._dirty & ut._deferred
+    path.write_bytes(baseline)  # explicit conflict resolution, not automatic merging
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    ut._cache.clear()
+    assert ut.load_uploaded_ids() == {"old", "pending"}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("scores", {"a": "bad"}), ("scores", {"a": True}),
+    ("scores", {"a": 10**400}), ("frigate_scores", {"a": 10**400}),
+    ("frigate_scores", {"a": float("nan")}),
+    ("frigate_files", {"f": []}), ("crop_dims", {"a": [1]}),
+    ("crop_dims", {"a": [1, "bad"]}), ("frigate_count", "bad"),
+])
+def test_invalid_nested_values_preserve_bytes(isolated_cache, field, value):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    raw = json.dumps({"by_person": {"Alice": {field: value}}}).encode()
+    path.write_bytes(raw)
+    with pytest.raises(ut.TrackerReadError):
+        ut.mark_uploaded("new", "Alice")
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("fault", ["replace", "file_fsync", "dir_fsync"])
+def test_immediate_and_periodic_write_faults(isolated_cache, monkeypatch, batched, fault):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    ut.mark_uploaded("old", "Alice")
+    before = path.read_bytes()
+    if batched:
+        ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+        monkeypatch.setattr(ut, "_BATCH_FLUSH_EVERY", 1)
+    real_fsync = os.fsync
+    calls = 0
+
+    def fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == (1 if fault == "file_fsync" else 2):
+            raise OSError("injected")
+        real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        if fault == "replace":
+            m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        else:
+            m.setattr(os, "fsync", fsync)
+        with pytest.raises(ut.TrackerWriteError):
+            ut.mark_uploaded("new", "Alice")
+    if fault != "dir_fsync":
+        assert path.read_bytes() == before
+    if batched:
+        assert str(path) in ut._dirty & ut._deferred
+        ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    else:
+        ut.mark_uploaded("new", "Alice")  # explicit idempotent retry
+    assert ut._lock_depth == 0
+    ut._cache.clear()
+    assert ut.load_uploaded_ids() == {"old", "new"}
+    assert not list(isolated_cache.glob(".*.tmp"))
 
 
 def test_filter_returns_all_when_empty():
@@ -381,3 +818,275 @@ def test_batch_flushes_incrementally_bounding_crash_loss(isolated_cache):
 
     on_disk = json.loads(tracker_path.read_text())
     assert len(on_disk["by_person"]["Alice"]["asset_ids"]) == _BATCH_FLUSH_EVERY + 1
+
+
+@pytest.mark.parametrize("mark_name,filename,flat", [
+    ("mark_uploaded", "UPLOAD_TRACKER_FILE", "uploaded_asset_ids"),
+    ("mark_rejected", "REJECT_TRACKER_FILE", "rejected_asset_ids"),
+])
+def test_new_shared_asset_marks_are_person_scoped(isolated_cache, mark_name, filename, flat):
+    """Catch global/new name-keyed writes leaking exclusions across stable IDs."""
+    from winnow import upload_tracker as ut
+
+    mark = getattr(ut, mark_name)
+    mark("A", "Alice", instance="i1", person_id="p1")
+
+    def filtered(name, pid, instance="i1", retry=False):
+        return ut.filter_already_uploaded(
+            ["A", "B", "B"], retry, person_name=name, instance=instance, person_id=pid,
+        )
+
+    assert filtered("Alice", "p1") == ["B", "B"]
+    assert filtered("Bob", "p2") == ["A", "B", "B"]
+    assert filtered("Alice", "p3") == ["A", "B", "B"]
+    assert filtered("Alicia", "p1") == ["B", "B"]
+    assert filtered("Alice", "p1", "i2") == ["A", "B", "B"]
+    expected_retry = ["A", "B", "B"] if mark_name == "mark_rejected" else ["B", "B"]
+    assert filtered("Alice", "p1", retry=True) == expected_retry
+    mark("A", "Bob", instance="i1", person_id="p2")
+    ut._cache.clear()
+    assert filtered("Bob", "p2") == ["B", "B"]
+    data = json.loads((isolated_cache / getattr(ut, filename)).read_text())
+    assert data.get(flat, []) == []
+    assert all("A" not in ut._get_ids(e) for e in data.get("by_person", {}).values())
+    assert ut.filter_already_uploaded(["A"]) == []
+
+
+@pytest.mark.parametrize("version,scopes", [
+    (None, {}), (True, {}), (2, {}), (1, []), (1, {"": {}}),
+    (1, {"i": {"": {}}}),
+    (1, {"i": {"p": {"person_name": "", "asset_ids": []}}}),
+    (1, {"i": {"p": {"person_name": "Alice", "asset_ids": [1]}}}),
+])
+def test_eligibility_schema_validation_preserves_bytes(isolated_cache, version, scopes):
+    """Catch accepting unsupported/malformed scope data and rewriting its bytes."""
+    from winnow import upload_tracker as ut
+
+    data = {"by_identity": scopes}
+    if version is not None:
+        data["eligibility_schema_version"] = version
+    raw = json.dumps(data).encode()
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.write_bytes(raw)
+    with pytest.raises(ut.TrackerReadError):
+        ut.load_uploaded_ids()
+    with pytest.raises(ut.TrackerReadError):
+        ut.mark_uploaded("A", "Alice", instance="i", person_id="p")
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"instance": "i"}, {"person_id": "p"},
+    {"instance": "", "person_id": "p"}, {"instance": 1, "person_id": "p"},
+])
+def test_partial_identity_never_saves(isolated_cache, kwargs):
+    """Catch a partial explicit pair silently falling back to a global mark."""
+    from winnow import upload_tracker as ut
+
+    for operation in (ut.mark_uploaded, ut.mark_rejected):
+        with pytest.raises(ValueError):
+            operation("A", "Alice", **kwargs)
+    with pytest.raises(ValueError):
+        ut.filter_already_uploaded(["A"], **kwargs)
+    assert not list(isolated_cache.glob("*.json"))
+
+
+def test_mapping_and_count_conversion_preserves_history(isolated_cache):
+    """Catch sorting historical list values during metadata-only conversion."""
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.write_text(json.dumps({"by_person": {
+        "Alice": ["z", "a", "z"], "Bob": ["z", "a", "z"],
+    }}))
+    ut.record_frigate_file("Alice", "a.jpg", "a")
+    ut.update_frigate_count("Bob", 4)
+    ut._cache.clear()
+    data = ut._load(ut.UPLOAD_TRACKER_FILE)
+    assert data["by_person"]["Alice"]["asset_ids"] == ["z", "a", "z"]
+    assert data["by_person"]["Alice"]["frigate_files"] == {"a.jpg": "a"}
+    assert data["by_person"]["Bob"]["asset_ids"] == ["z", "a", "z"]
+    assert data["by_person"]["Bob"]["frigate_count"] == 4
+
+
+@pytest.mark.parametrize("filename,flat,mark", [
+    ("UPLOAD_TRACKER_FILE", "uploaded_asset_ids", "mark_uploaded"),
+    ("REJECT_TRACKER_FILE", "rejected_asset_ids", "mark_rejected"),
+])
+def test_scoped_write_preserves_legacy_history(isolated_cache, caplog, filename, flat, mark):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / getattr(ut, filename)
+    original = {flat: ["flat"], "extra": {"keep": 1}, "by_person": {
+        "Alice": ["z", "a", "z"],
+        "Bob": {"asset_ids": ["bob"], "frigate_files": {"b.jpg": "bob"}, "extra": 2},
+    }}
+    path.write_text(json.dumps(original))
+    kwargs = {"instance": "i", "person_id": "p"}
+    assert ut.filter_already_uploaded(
+        ["flat", "z", "bob", "new", "new"], person_name="Alice", **kwargs,
+    ) == ["bob", "new", "new"]
+    assert "histor" in caplog.text.lower()
+    getattr(ut, mark)("new", "Alice", **kwargs)
+    ut._cache.clear()
+    data = json.loads(path.read_text())
+    assert data[flat] == original[flat] and data["extra"] == original["extra"]
+    assert data["by_person"]["Bob"] == original["by_person"]["Bob"]
+    alice = data["by_person"]["Alice"]
+    assert (alice if isinstance(alice, list) else alice["asset_ids"]) == ["z", "a", "z"]
+    assert data["by_identity"]["i"]["p"]["asset_ids"] == ["new"]
+    assert ut.filter_already_uploaded(["flat", "z", "new"], person_name="Alice", **kwargs) == []
+    assert ut.filter_already_uploaded(
+        ["flat", "z", "new"], person_name="Other", instance="i", person_id="other",
+    ) == ["z", "new"]
+
+
+def test_retry_rename_and_scoped_reset(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    monkeypatch.setattr(ut, "_get_frigate_url", lambda: "")
+    ut.mark_uploaded("up", "Alice", instance="i", person_id="p1")
+    ut.mark_rejected("bad", "Alice", instance="i", person_id="p1")
+    ut.mark_rejected("other", "Bob", instance="i", person_id="p2")
+    before = {p.name: p.read_bytes() for p in isolated_cache.glob("*.json")}
+    kw = dict(person_name="Alicia", instance="i", person_id="p1")
+    assert ut.filter_already_uploaded(["up", "bad"], True, **kw) == ["bad"]
+    assert ut.filter_already_uploaded(["up", "bad"], **kw) == []
+    assert {p.name: p.read_bytes() for p in isolated_cache.glob("*.json")} == before
+    assert ut.filter_already_uploaded(["up"], person_name="Alice", instance="i", person_id="p2") == ["up"]
+    assert ut.filter_already_uploaded(["up"], person_name="Alice") == []
+    assert ut.load_uploaded_ids() == {"up"} and ut.load_rejected_ids() == {"bad", "other"}
+    summary = ut.get_person_summary()
+    assert summary["Alice"]["uploaded"] == 1 and summary["Alice"]["rejected"] == 1
+    assert summary["Alice"]["frigate_files"] == {}
+    ut.reset_person("Alice")
+    ut._cache.clear()
+    assert ut.load_uploaded_ids() == set() and ut.load_rejected_ids() == {"other"}
+    ut.reset_person("Bob")
+    assert ut.load_rejected_ids() == set()
+
+
+@pytest.mark.parametrize("filename,mark", [
+    ("UPLOAD_TRACKER_FILE", "mark_uploaded"),
+    ("REJECT_TRACKER_FILE", "mark_rejected"),
+])
+@pytest.mark.parametrize("fault", ["replace", "file_fsync", "dir_fsync"])
+def test_scoped_flush_failure_retains_marks(isolated_cache, monkeypatch, fault, filename, mark):
+    from winnow import upload_tracker as ut
+
+    filename = getattr(ut, filename)
+    path = isolated_cache / filename
+    raw = b'{"by_person":{"Old":["z","a","z"]},"extra":1}'
+    path.write_bytes(raw)
+    ut.begin_batch(filename)
+    getattr(ut, mark)("new", "Alice", instance="i", person_id="p")
+    real_fsync = os.fsync
+    calls = 0
+
+    def fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == (1 if fault == "file_fsync" else 2):
+            raise OSError("injected")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        if fault == "replace":
+            m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        else:
+            m.setattr(os, "fsync", fsync)
+        with pytest.raises(ut.TrackerWriteError):
+            ut.flush_batch(filename)
+    assert ut._lock_depth == 0
+    if fault != "dir_fsync":
+        assert path.read_bytes() == raw
+    ut.flush_batch(filename)
+    ut._cache.clear()
+    data = ut._load(filename)
+    assert data["by_person"]["Old"] == ["z", "a", "z"] and data["extra"] == 1
+    assert data["by_identity"]["i"]["p"]["asset_ids"] == ["new"]
+
+
+def test_scoped_rejected_periodic_failure_retains_mark(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    filename = ut.REJECT_TRACKER_FILE
+    path = isolated_cache / filename
+    ut.mark_rejected("old", "Alice", instance="i", person_id="p")
+    before = path.read_bytes()
+    ut.begin_batch(filename)
+    monkeypatch.setattr(ut, "_BATCH_FLUSH_EVERY", 1)
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        with pytest.raises(ut.TrackerWriteError):
+            ut.mark_rejected("new", "Alice", instance="i", person_id="p")
+    assert path.read_bytes() == before
+    assert str(path) in ut._dirty & ut._deferred
+    ut.flush_batch(filename)
+    assert ut._lock_depth == 0
+    ut._cache.clear()
+    assert ut.load_rejected_ids() == {"old", "new"}
+    assert not list(isolated_cache.glob(".*.tmp"))
+
+
+def test_scoped_rejected_failed_flush_refuses_competing_change(isolated_cache, monkeypatch):
+    from winnow import upload_tracker as ut
+
+    filename = ut.REJECT_TRACKER_FILE
+    path = isolated_cache / filename
+    ut.mark_rejected("old", "Alice", instance="i", person_id="p")
+    ut.begin_batch(filename)
+    ut.mark_rejected("pending", "Alice", instance="i", person_id="p")
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("injected")))
+        with pytest.raises(ut.TrackerWriteError):
+            ut.flush_batch(filename)
+    baseline = path.read_bytes()
+    concurrent = (
+        b'{"eligibility_schema_version":1,"by_identity":'
+        b'{"i":{"q":{"person_name":"Bob","asset_ids":["other"]}}}}'
+    )
+    path.write_bytes(concurrent)
+    for retry in (ut.begin_batch, ut.flush_batch):
+        with pytest.raises(ut.TrackerWriteError, match="changed"):
+            retry(filename)
+        assert path.read_bytes() == concurrent
+        assert ut._lock_depth == 0
+        assert "pending" in ut._cache[str(path)]["by_identity"]["i"]["p"]["asset_ids"]
+        assert str(path) in ut._dirty & ut._deferred
+    path.write_bytes(baseline)
+    ut.flush_batch(filename)
+    ut._cache.clear()
+    assert ut.load_rejected_ids() == {"old", "pending"}
+
+
+@pytest.mark.parametrize("filename,mark", [
+    ("UPLOAD_TRACKER_FILE", "mark_uploaded"),
+    ("REJECT_TRACKER_FILE", "mark_rejected"),
+])
+def test_scoped_mark_preserves_unknown_identity_fields(isolated_cache, filename, mark):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / getattr(ut, filename)
+    original = {
+        "eligibility_schema_version": 1,
+        "unknown_root": {"nested": [1, {"keep": True}]},
+        "by_identity": {
+            "i": {
+                "p": {"person_name": "Alice", "asset_ids": ["old"], "unknown": {"x": [1, 2]}},
+                "q": {"person_name": "Bob", "asset_ids": ["other"], "unknown": [3]},
+            },
+            "j": {"r": {"person_name": "Carol", "asset_ids": ["third"], "unknown": False}},
+        },
+    }
+    path.write_text(json.dumps(original))
+    getattr(ut, mark)("new", "Alicia", instance="i", person_id="p")
+    ut._cache.clear()
+    persisted = ut._load(getattr(ut, filename))
+    assert persisted["unknown_root"] == original["unknown_root"]
+    assert persisted["by_identity"]["i"]["q"] == original["by_identity"]["i"]["q"]
+    assert persisted["by_identity"]["j"] == original["by_identity"]["j"]
+    updated = persisted["by_identity"]["i"]["p"]
+    assert updated["unknown"] == original["by_identity"]["i"]["p"]["unknown"]
+    assert updated["person_name"] == "Alicia"
+    assert set(updated["asset_ids"]) == {"old", "new"}

@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
@@ -25,8 +27,23 @@ jobs:
         run: uv lock --check
 
       - name: Install dependencies
-        run: uv sync --extra cpu
+        run: uv sync --frozen --extra cpu
 
-      - name: Run tests
-        run: uv run pytest
+      - name: Run tests (isolated, offline)
+        env:
+          PYTHON_DOTENV_DISABLED: "1"
+          IMMICH_URL: http://immich.test
+          FRIGATE_URL: http://frigate.test
+          API_KEY: placeholder-not-a-secret
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/pytest-scratch"
+          mkdir -p "$scratch/home" "$scratch/data" "$scratch/models"
+          # Run from an empty directory so nothing is imported from or written to the checkout.
+          cd "$(mktemp -d "$RUNNER_TEMP/pytest-cwd.XXXXXX")"
+          env -u OUTPUT_DIR -u CACHE_DIR \
+            HOME="$scratch/home" DATA_DIR="$scratch/data" \
+            INSIGHTFACE_HOME="$scratch/models" XDG_CACHE_HOME="$scratch/home/.cache" \
+            "$GITHUB_WORKSPACE/.venv/bin/pytest" -c "$GITHUB_WORKSPACE/pyproject.toml" --rootdir "$GITHUB_WORKSPACE" \
+            -p no:cacheprovider -q "$GITHUB_WORKSPACE/tests"
 

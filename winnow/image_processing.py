@@ -4,6 +4,7 @@ import logging
 import os
 import warnings
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -43,7 +44,7 @@ def align_face(img: Image.Image, landmarks: list[list[float]] | np.ndarray) -> I
     try:
         from insightface.utils.face_align import norm_crop
 
-        img_np = np.asarray(img)
+        img_np = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
         lm = np.array(landmarks, dtype=np.float32)
         if lm.shape != (5, 2):
             logger.debug("Invalid landmark shape: %s, expected (5, 2)", lm.shape)
@@ -51,7 +52,7 @@ def align_face(img: Image.Image, landmarks: list[list[float]] | np.ndarray) -> I
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*estimate.*is deprecated", category=FutureWarning)
             aligned = norm_crop(img_np, lm)
-        return Image.fromarray(aligned)
+        return Image.fromarray(cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB))
     except ImportError:
         logger.debug("InsightFace not available for face alignment")
         return None
@@ -131,7 +132,7 @@ def process_face_mode(
             search_crop = img.crop(search_box)
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message=".*estimate.*is deprecated", category=FutureWarning)
-                detected = insightface_app.get(np.asarray(search_crop))
+                detected = insightface_app.get(cv2.cvtColor(np.asarray(search_crop.convert("RGB")), cv2.COLOR_RGB2BGR))
             if detected:
                 cx, cy = search_crop.width / 2, search_crop.height / 2
                 best = min(
