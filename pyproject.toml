@@ -62,6 +62,17 @@ required-environments = [
     "sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 
+# From 1.27, onnxruntime-gpu on PyPI is built for CUDA 13, which needs a CUDA 13
+# runtime and drops Maxwell/Pascal/Volta GPUs. The gpu image ships CUDA 12, so
+# take the official CUDA 12.x build of the same release from Microsoft's feed.
+[[tool.uv.index]]
+name = "onnxruntime-cuda-12"
+url = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/"
+explicit = true
+
+[tool.uv.sources]
+onnxruntime-gpu = { index = "onnxruntime-cuda-12" }
+
 
 [dependency-groups]
 dev = [
