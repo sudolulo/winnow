@@ -166,6 +166,12 @@ https://repositories.intel.com/graphics/ubuntu jammy flex" \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 
+# Refuse to ship an image whose inference stack cannot load (e.g. an
+# onnxruntime-gpu built for a CUDA major the image lacks), which would otherwise
+# run with no embeddings. Import-only: no GPU, model or network needed.
+COPY scripts/docker/check-inference-stack.py /usr/local/lib/winnow/check-inference-stack.py
+RUN /app/.venv/bin/python /usr/local/lib/winnow/check-inference-stack.py "$VARIANT"
+
 # App user 568:568 owns only the writable paths: data, staged output, the legacy
 # CACHE_DIR location and the model cache (also the defaults for named volumes).
 RUN groupadd -g 568 apps && useradd -u 568 -g apps -m -s /bin/bash appuser \
