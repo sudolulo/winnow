@@ -242,6 +242,72 @@ def test_no_failure_masking_in_dockerfile_runs():
     assert len(gpu) == 1 and '"$VARIANT" = "gpu"' in gpu[0]
 
 
+def _locked(name):
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    return next(p for p in lock["package"] if p["name"] == name)
+
+
+def test_gpu_onnxruntime_is_the_cuda12_build_of_the_cpu_release():
+    # PyPI's onnxruntime-gpu >= 1.27 needs CUDA 13 (libcudart.so.13); the gpu
+    # base image ships CUDA 12, where that wheel fails to import. The gpu build
+    # also overlays it on insightface's CPU onnxruntime, so the releases match.
+    gpu, cpu = _locked("onnxruntime-gpu"), _locked("onnxruntime")
+    assert "/onnxruntime-cuda-12/" in gpu["source"]["registry"]
+    assert gpu["version"] == cpu["version"]
+    assert BASE_ALIASES["base-amd64-gpu"].split(":")[1].startswith("12.")
+
+
+def test_runtime_build_fails_when_the_inference_stack_cannot_load():
+    runs = _runs("runtime")
+    nvidia = next(n for n, i in enumerate(runs) if "register-nvidia-libs" in i)
+    checks = [n for n, i in enumerate(runs) if "check-inference-stack" in i]
+    assert len(checks) == 1 and checks[0] > nvidia
+    assert '"$VARIANT"' in runs[checks[0]]
+
+
+def _stub_stack(tmp_path, providers=None, ort_error=None, loadable=()):
+    # sitecustomize stands in for the dynamic linker: only `loadable` libraries load.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import ctypes\n"
+        f"_ok = {list(loadable)!r}\n"
+        "def _cdll(name, *a, **k):\n"
+        "    if name not in _ok:\n"
+        "        raise OSError(name + ': cannot open shared object file')\n"
+        "ctypes.CDLL = _cdll\n"
+    )
+    ort = tmp_path / "onnxruntime"
+    ort.mkdir()
+    body = f"raise ImportError({ort_error!r})\n" if ort_error else ""
+    body += f"__version__ = '0'\ndef get_available_providers():\n    return {providers!r}\n"
+    (ort / "__init__.py").write_text(body)
+    app = tmp_path / "insightface" / "app"
+    app.mkdir(parents=True)
+    (tmp_path / "insightface" / "__init__.py").write_text("")
+    (app / "__init__.py").write_text("class FaceAnalysis: pass\n")
+    return _clean_env(PYTHONPATH=str(tmp_path))
+
+
+CUDA12_LIBS = ["libcudart.so.12", "libcudnn.so.9", "libcufft.so.11", "libcurand.so.10"]
+CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+@pytest.mark.parametrize(
+    "variant,providers,ort_error,loadable,code",
+    [
+        ("gpu", CUDA_PROVIDERS, None, CUDA12_LIBS, 0),
+        ("gpu", ["CPUExecutionProvider"], None, CUDA12_LIBS, 1),
+        ("gpu", None, "libcudart.so.13: cannot open shared object file", CUDA12_LIBS, 1),
+        ("gpu", CUDA_PROVIDERS, None, [n for n in CUDA12_LIBS if n != "libcudnn.so.9"], 1),
+        ("cpu", ["CPUExecutionProvider"], None, [], 0),
+    ],
+)
+def test_inference_stack_check(tmp_path, variant, providers, ort_error, loadable, code):
+    script = ROOT / "scripts" / "docker" / "check-inference-stack.py"
+    env = _stub_stack(tmp_path, providers, ort_error, loadable)
+    result = subprocess.run([sys.executable, str(script), variant], env=env, capture_output=True, text=True)
+    assert result.returncode == code, result.stderr
+
+
 def test_build_stage_compiles_bytecode_into_root_owned_venv():
     # The runtime venv is root-owned and read-only to appuser, so Python cannot
     # write __pycache__ at import time: compile it during the build instead.
