@@ -12,7 +12,7 @@ conf="${2:-/etc/ld.so.conf.d/nvidia-pip.conf}"
 
 # Directories provided by the gpu extra in pyproject.toml. Verified against the
 # locked x86_64 wheels (nvidia-cuda-runtime-cu12 12.9.79, nvidia-cudnn-cu12
-# 9.23.2.1, nvidia-cufft-cu12 11.4.1.4, nvidia-curand-cu12 10.3.10.19): each
+# 9.10.2.21, nvidia-cufft-cu12 11.4.1.4, nvidia-curand-cu12 10.3.10.19): each
 # ships its shared libraries under nvidia/<name>/lib.
 for name in cuda_runtime cudnn cufft curand; do
     if [ ! -d "$site/nvidia/$name/lib" ]; then

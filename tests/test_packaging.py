@@ -257,6 +257,13 @@ def test_gpu_onnxruntime_is_the_cuda12_build_of_the_cpu_release():
     assert BASE_ALIASES["base-amd64-gpu"].split(":")[1].startswith("12.")
 
 
+def test_gpu_cudnn_still_supports_pre_turing_gpus():
+    # cuDNN 9.11 dropped Maxwell/Pascal/Volta: on those GPUs every convolution
+    # fails with CUDNN_BACKEND_API_FAILED although the model loads fine.
+    major, minor = (int(p) for p in _locked("nvidia-cudnn-cu12")["version"].split(".")[:2])
+    assert (major, minor) < (9, 11)
+
+
 def test_runtime_build_fails_when_the_inference_stack_cannot_load():
     runs = _runs("runtime")
     nvidia = next(n for n, i in enumerate(runs) if "register-nvidia-libs" in i)
