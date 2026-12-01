@@ -265,7 +265,16 @@ def test_runtime_build_fails_when_the_inference_stack_cannot_load():
     assert '"$VARIANT"' in runs[checks[0]]
 
 
-def _stub_stack(tmp_path, providers=None, ort_error=None):
+def _stub_stack(tmp_path, providers=None, ort_error=None, loadable=()):
+    # sitecustomize stands in for the dynamic linker: only `loadable` libraries load.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import ctypes\n"
+        f"_ok = {list(loadable)!r}\n"
+        "def _cdll(name, *a, **k):\n"
+        "    if name not in _ok:\n"
+        "        raise OSError(name + ': cannot open shared object file')\n"
+        "ctypes.CDLL = _cdll\n"
+    )
     ort = tmp_path / "onnxruntime"
     ort.mkdir()
     body = f"raise ImportError({ort_error!r})\n" if ort_error else ""
@@ -278,18 +287,23 @@ def _stub_stack(tmp_path, providers=None, ort_error=None):
     return _clean_env(PYTHONPATH=str(tmp_path))
 
 
+CUDA12_LIBS = ["libcudart.so.12", "libcudnn.so.9", "libcufft.so.11", "libcurand.so.10"]
+CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
 @pytest.mark.parametrize(
-    "variant,providers,ort_error,code",
+    "variant,providers,ort_error,loadable,code",
     [
-        ("gpu", ["CUDAExecutionProvider", "CPUExecutionProvider"], None, 0),
-        ("gpu", ["CPUExecutionProvider"], None, 1),
-        ("gpu", None, "libcudart.so.13: cannot open shared object file", 1),
-        ("cpu", ["CPUExecutionProvider"], None, 0),
+        ("gpu", CUDA_PROVIDERS, None, CUDA12_LIBS, 0),
+        ("gpu", ["CPUExecutionProvider"], None, CUDA12_LIBS, 1),
+        ("gpu", None, "libcudart.so.13: cannot open shared object file", CUDA12_LIBS, 1),
+        ("gpu", CUDA_PROVIDERS, None, [n for n in CUDA12_LIBS if n != "libcudnn.so.9"], 1),
+        ("cpu", ["CPUExecutionProvider"], None, [], 0),
     ],
 )
-def test_inference_stack_check(tmp_path, variant, providers, ort_error, code):
+def test_inference_stack_check(tmp_path, variant, providers, ort_error, loadable, code):
     script = ROOT / "scripts" / "docker" / "check-inference-stack.py"
-    env = _stub_stack(tmp_path, providers, ort_error)
+    env = _stub_stack(tmp_path, providers, ort_error, loadable)
     result = subprocess.run([sys.executable, str(script), variant], env=env, capture_output=True, text=True)
     assert result.returncode == code, result.stderr
 
