@@ -7,6 +7,10 @@ updates:
     groups:
       python-deps:
         patterns: ["*"]
+    ignore:
+      # cuDNN 9.11+ dropped pre-Turing GPUs; see the gpu extra in pyproject.toml.
+      - dependency-name: "nvidia-cudnn-cu12"
+        versions: [">=9.11"]
 
   - package-ecosystem: "docker"
     directory: "/"
