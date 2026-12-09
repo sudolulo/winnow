@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (upgrade notes)
 
+- CI: a newer push or PR update cancels the older queued or running test run on the same ref (workflow `concurrency`), so superseded commits no longer hold the shared runner; release and publish workflows queue instead of cancelling.
 - **Exit status is now truthful**: `winnow`, `python -m winnow` and run-once containers exit `0` (clean), `2` (failures plus useful work), `1` (failures without useful work, or a configuration/read error), `130` (Ctrl-C/SIGINT) or `143` (SIGTERM). Previously a run exited `0` even when uploads failed. Scheduled containers log a nonzero run and keep running. See "Exit status and dry run" in the README.
 - **`DRY_RUN=true` is a real read-only preview**: it never resets, merges, persists counts, stages, uploads or writes a log file, including when set only in `.env`, and never loads the face model.
 - **New container runner**: `entrypoint.sh` now execs `winnow-runner` (same `CRON_SCHEDULE` semantics: unset runs once, empty idles, otherwise scheduled). The next run is timed from the previous run's completion without catch-up; `docker stop` stops cooperatively. The healthcheck now uses `winnow-health` (live runner heartbeat) instead of a PID file. The bundled `compose.yml` sets `stop_grace_period: 60s`; add it to your own compose file. `TRACE_CROP_SIZE` is ignored while idling with an empty `CRON_SCHEDULE`. `python scheduler.py` remains as a shim.
