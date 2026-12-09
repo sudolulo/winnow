@@ -5,12 +5,12 @@ winnow inference benchmark: GPU vs CPU throughput.
 Measures InsightFace (ArcFace) latency and throughput.
 Run with FORCE_CPU=true for CPU-only baseline.
 
-Usage inside container:
+Not shipped in the image; run it from a checkout:
     # GPU mode:
-    docker exec winnow python /app/scripts/benchmark.py
+    uv run --extra gpu python scripts/benchmark.py
 
     # CPU mode:
-    docker exec -e FORCE_CPU=true winnow python /app/scripts/benchmark.py
+    FORCE_CPU=true uv run --extra cpu python scripts/benchmark.py
 """
 
 import sys
