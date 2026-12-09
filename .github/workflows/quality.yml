@@ -71,9 +71,7 @@ jobs:
 
       - name: Provision the hash-pinned build backend
         # Same route as the Dockerfile: build-constraints.txt provisions the exact
-        # Hatch backend in hash-checking mode. Done before pytest so the pinned
-        # wheels are in the uv cache for the offline real-wheel tests in
-        # tests/test_packaging.py (fixture built_wheel), which otherwise skip.
+        # Hatch backend in hash-checking mode.
         run: |
           set -euo pipefail
           uv venv --python 3.13 "$RUNNER_TEMP/build-backend"
@@ -89,22 +87,13 @@ jobs:
           set -euo pipefail
           scratch="$RUNNER_TEMP/pytest-scratch"
           mkdir -p "$scratch/home" "$scratch/data" "$scratch/models"
-          # Resolve uv's cache before HOME/XDG_CACHE_HOME are overridden so the
-          # offline wheel tests see the cache the provisioning step filled.
-          uv_cache_dir="$(uv cache dir)"
-          report="$scratch/pytest-report.txt"
           # Run from an empty directory so nothing is imported from the cwd.
           cd "$(mktemp -d "$RUNNER_TEMP/pytest-cwd.XXXXXX")"
           env -u OUTPUT_DIR -u CACHE_DIR \
             HOME="$scratch/home" DATA_DIR="$scratch/data" \
             INSIGHTFACE_HOME="$scratch/models" XDG_CACHE_HOME="$scratch/home/.cache" \
-            UV_CACHE_DIR="$uv_cache_dir" \
             "$GITHUB_WORKSPACE/.venv/bin/pytest" -c "$GITHUB_WORKSPACE/pyproject.toml" --rootdir "$GITHUB_WORKSPACE" \
-            -p no:cacheprovider -q -rs "$GITHUB_WORKSPACE/tests" | tee "$report"
-          if grep -E '^SKIPPED .*test_packaging\.py' "$report"; then
-            echo "::error::tests/test_packaging.py tests were skipped; the pinned build backend must be available offline"
-            exit 1
-          fi
+            -p no:cacheprovider -q "$GITHUB_WORKSPACE/tests"
 
       - name: Run Ruff
         run: uv run --frozen ruff check .

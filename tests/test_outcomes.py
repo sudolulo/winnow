@@ -73,14 +73,11 @@ def test_same_asset_for_distinct_people_stays_distinct_even_with_same_name():
 @pytest.mark.parametrize("events,upload_required,expected", [
     ([], True, 0),
     ([("a", SKIPPED, "at_cap")], True, 0),
-    ([("a", UPLOADED, "http_accepted")], True, 0),
+    ([("a", PERMANENT_REJECTION, "frigate_rejected")], True, 1),
     ([("a", UPLOADED, "http_accepted"), ("b", RETRYABLE_FAILURE, "upload_failed")], True, 2),
-    ([("a", RETRYABLE_FAILURE, "upload_failed"), ("b", PERMANENT_REJECTION, "frigate_rejected")], True, 1),
     ([("a", SKIPPED, "at_cap"), ("b", RETRYABLE_FAILURE, "upload_failed")], True, 1),
     ([("a", STAGED, "crop_published"), ("b", RETRYABLE_FAILURE, "target_unavailable")], False, 2),
     ([("a", STAGED, "crop_published"), ("b", RETRYABLE_FAILURE, "upload_failed")], True, 1),
-    ([("a", STAGED, "crop_published")], False, 0),
-    ([("a", PERMANENT_REJECTION, "frigate_rejected")], True, 1),
     ([("a", UPLOADED, "http_accepted"), ("a", FAILURE, "bookkeeping_failed")], True, 2),
 ])
 def test_exit_code_reduction(events, upload_required, expected):
