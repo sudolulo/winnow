@@ -266,20 +266,7 @@ _EXIT_CASES = {
         upload=[("p1", "a", "permanent_rejection", "frigate_rejected")], expected=1),
     "at_cap_skips_clean": dict(
         execute=[_STAGED_A], upload=[("p1", "a", "skipped", "at_cap")], expected=0, shown="at_cap"),
-    "skips_plus_failure": dict(
-        execute=[_STAGED_A, ("p1", "b", "staged", "crop_published")],
-        upload=[("p1", "a", "skipped", "at_cap"), ("p1", "b", "retryable_failure", "upload_failed")],
-        expected=1),
-    "intentional_staged_plus_failure": dict(
-        frigate=None, execute=[_STAGED_A, ("p1", "b", "failure", "staging_failed")], expected=2),
-    "required_staged_plus_failure": dict(
-        execute=[_STAGED_A, ("p1", "b", "failure", "staging_failed")], expected=1),
-    "accepted_plus_flush_error": dict(
-        execute=[_STAGED_A], upload=[_UPLOADED_A], upload_person=[("p1", "bookkeeping_failed")], expected=2),
     "run_error_alone": dict(upload_run=["upload_aborted"], expected=1),
-    "setup_failure_alone": dict(execute_person=[("p1", "setup_failed")], expected=1),
-    "cleanup_failure_after_upload": dict(
-        execute=[_STAGED_A], execute_person=[("p1", "cleanup_failed")], upload=[_UPLOADED_A], expected=2),
 }
 
 

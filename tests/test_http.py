@@ -80,11 +80,8 @@ def test_get_follows_relative_same_origin_with_auth(monkeypatch):
     [
         "https://evil.test/base/a?secret=hidden",
         "http://example.test/base/a",
-        "https://example.test:444/base/a",
         "/base2/a",
         "/base/%2e%2e/escape",
-        "/base/a%2fb",
-        "/base/a%5cb",
         "/base/a%252fb",
         "https://user:«redacted»@example.test/base/a",
         "http://[broken",

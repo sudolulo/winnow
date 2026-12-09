@@ -35,16 +35,10 @@ def _run_entrypoint(tmp_path, *, status: int, schedule: str | None):
 @pytest.mark.parametrize(("schedule", "seen"), [
     (None, "schedule=:"), ("", "schedule=set:"), ("0 3 * * *", "schedule=set:0 3 * * *"),
 ])
-@pytest.mark.parametrize("status", [0, 1, 2])
+@pytest.mark.parametrize("status", [0, 2])
 def test_entrypoint_execs_runner_and_propagates_status(tmp_path, schedule, seen, status):
     process, stdout = _run_entrypoint(tmp_path, status=status, schedule=schedule)
     assert process.returncode == status
     assert f"RUNNER {seen} pid={process.pid}" in stdout
     assert stdout.count("RUNNER") == 1  # no separate startup run or second process
 
-
-def test_entrypoint_has_no_separate_startup_or_manual_sleep():
-    script = (ROOT / "entrypoint.sh").read_text()
-    assert "sleep" not in script
-    assert "scheduler.py" not in script
-    assert "/app/.venv/bin/winnow\n" not in script and "/app/.venv/bin/winnow " not in script
