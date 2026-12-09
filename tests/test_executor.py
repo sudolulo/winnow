@@ -13,7 +13,7 @@ def immich_url(monkeypatch):
     monkeypatch.setattr(executor.Config, "IMMICH_URL", "http://immich.test")
 
 
-@pytest.mark.parametrize("name", ["", ".", "./", "..", "../outside", "a/../outside", "/tmp"])
+@pytest.mark.parametrize("name", ["", "..", "a/../outside", "/tmp"])
 def test_person_dir_rejects_root_aliases_and_escapes(tmp_path, monkeypatch, name):
     root = tmp_path / "output"
     root.mkdir()

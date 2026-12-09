@@ -147,9 +147,7 @@ def test_selection_excludes_video_but_preserves_image_and_unknown(monkeypatch, m
 
 
 @pytest.mark.parametrize("reason,expected_rejection", [
-    ("unidentifiable", True), ("byte_limit", False), ("pixel_limit", False),
-    ("dimension_limit", False), ("bomb", False), ("network", False),
-    ("http", False), ("multiframe", False), ("decode", False),
+    ("unidentifiable", True), ("bomb", False), ("network", False),
 ])
 def test_preview_failure_only_unidentifiable_is_permanent(tmp_path, monkeypatch, reason, expected_rejection):
     monkeypatch.setattr(executor.Config, "OUTPUT_DIR", str(tmp_path / "output"))

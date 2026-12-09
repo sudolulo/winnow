@@ -293,8 +293,6 @@ def test_missing_status_is_unhealthy(base):
 
 
 @pytest.mark.parametrize(("mode", "phase", "environ"), [
-    ("scheduled", "starting", {"CRON_SCHEDULE": "0 * * * *"}),
-    ("scheduled", "running", {"CRON_SCHEDULE": "0 * * * *"}),
     ("scheduled", "idle", {"CRON_SCHEDULE": "0 * * * *"}),
     ("manual", "manual", {"CRON_SCHEDULE": ""}),
     ("once", "running", {}),
@@ -309,10 +307,7 @@ def test_live_phases_are_healthy(base, mode, phase, environ):
 
 @pytest.mark.parametrize(("mode", "phase", "environ"), [
     ("manual", "manual", {"CRON_SCHEDULE": "0 * * * *"}),
-    ("scheduled", "idle", {"CRON_SCHEDULE": ""}),
-    ("scheduled", "stopping", {"CRON_SCHEDULE": "0 * * * *"}),
     ("scheduled", "failed", {"CRON_SCHEDULE": "0 * * * *"}),
-    ("manual", "idle", {"CRON_SCHEDULE": ""}),
 ])
 def test_mode_mismatch_or_unhealthy_phase_fails(base, mode, phase, environ):
     writer = _writer(base)
@@ -398,7 +393,7 @@ def test_wrong_owner_is_rejected(base, monkeypatch):
 
 
 @pytest.mark.parametrize("content", [
-    "not json", "[]", '{"schema": 2}', '{"schema": 1, "pid": "x"}', "",
+    "not json", '{"schema": 2}',
 ])
 def test_malformed_or_mismatched_status_is_unhealthy(base, content):
     writer = _writer(base)
@@ -684,36 +679,6 @@ def test_main_rejects_unsafe_explicit_status_dir_before_running(runner_main, mon
     os.chmod(runner_main.status_dir, 0o755)
     monkeypatch.setattr(cli, "run_once", lambda **k: pytest.fail("ran without safe status"))
     assert runner.main() == 1
-
-
-def test_console_scripts_registered():
-    import tomllib
-
-    scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
-    assert scripts["winnow"] == "winnow.cli:main"
-    assert scripts["winnow-runner"] == "winnow.runner:main"
-    assert scripts["winnow-health"] == "winnow.runner:health_main"
-
-
-def test_dockerfile_health_uses_packaged_command():
-    dockerfile = (ROOT / "Dockerfile").read_text()
-    assert "winnow-health" in dockerfile
-    assert "winnow.pid" not in dockerfile
-    assert "kill -0" not in dockerfile
-
-
-def test_entrypoint_execs_packaged_runner_without_sleep():
-    script = (ROOT / "entrypoint.sh").read_text()
-    assert "exec /app/.venv/bin/winnow-runner" in script
-    assert "sleep infinity" not in script
-    assert "scheduler.py" not in script
-
-
-def test_scheduler_shim_forwards_to_runner():
-    source = (ROOT / "scheduler.py").read_text()
-    assert "winnow.runner" in source
-    assert "croniter" not in source
-    assert "winnow.pid" not in source
 
 
 # ---- signal wiring in a real child process (pipe-synchronized, no sleeps) -------

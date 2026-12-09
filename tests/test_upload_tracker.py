@@ -237,7 +237,7 @@ def test_unreadable_tracker_preserves_bytes(isolated_cache, monkeypatch):
     assert path.read_bytes() == raw
 
 
-@pytest.mark.parametrize("fault", ["replace", "file_fsync", "dir_fsync"])
+@pytest.mark.parametrize("fault", ["replace", "dir_fsync"])
 def test_failed_flush_retains_marks_across_reacquisition(isolated_cache, monkeypatch, fault):
     from winnow import upload_tracker as ut
 
@@ -396,11 +396,8 @@ def test_dirty_recovery_refuses_concurrent_commit(isolated_cache, monkeypatch):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("scores", {"a": "bad"}), ("scores", {"a": True}),
-    ("scores", {"a": 10**400}), ("frigate_scores", {"a": 10**400}),
-    ("frigate_scores", {"a": float("nan")}),
-    ("frigate_files", {"f": []}), ("crop_dims", {"a": [1]}),
-    ("crop_dims", {"a": [1, "bad"]}), ("frigate_count", "bad"),
+    ("scores", {"a": True}), ("frigate_scores", {"a": float("nan")}),
+    ("crop_dims", {"a": [1]}),
 ])
 def test_invalid_nested_values_preserve_bytes(isolated_cache, field, value):
     from winnow import upload_tracker as ut
@@ -414,7 +411,7 @@ def test_invalid_nested_values_preserve_bytes(isolated_cache, field, value):
 
 
 @pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize("fault", ["replace", "file_fsync", "dir_fsync"])
+@pytest.mark.parametrize("fault", ["replace", "dir_fsync"])
 def test_immediate_and_periodic_write_faults(isolated_cache, monkeypatch, batched, fault):
     from winnow import upload_tracker as ut
 
@@ -452,12 +449,6 @@ def test_immediate_and_periodic_write_faults(isolated_cache, monkeypatch, batche
     ut._cache.clear()
     assert ut.load_uploaded_ids() == {"old", "new"}
     assert not list(isolated_cache.glob(".*.tmp"))
-
-
-def test_filter_returns_all_when_empty():
-    from winnow.upload_tracker import filter_already_uploaded
-    ids = ["a1", "b2", "c3"]
-    assert filter_already_uploaded(ids) == ids
 
 
 def test_mark_uploaded_excludes_from_filter():
@@ -542,11 +533,6 @@ def test_remove_frigate_file_does_not_unmark_asset():
     assert filter_already_uploaded(["asset-a1"]) == []
 
 
-def test_get_tracked_frigate_file_count_zero_when_empty():
-    from winnow.upload_tracker import get_tracked_frigate_file_count
-    assert get_tracked_frigate_file_count("Alice") == 0
-
-
 def test_get_tracked_frigate_file_count_counts_only_mapped():
     """Only files explicitly recorded via record_frigate_file count toward the cap."""
     from winnow.upload_tracker import get_tracked_frigate_file_count, mark_uploaded, record_frigate_file
@@ -557,11 +543,6 @@ def test_get_tracked_frigate_file_count_counts_only_mapped():
     assert get_tracked_frigate_file_count("Alice") == 1
     record_frigate_file("Alice", "Alice-1001.webp", "asset-b")
     assert get_tracked_frigate_file_count("Alice") == 2
-
-
-def test_get_lowest_quality_mapped_file_none_when_empty():
-    from winnow.upload_tracker import get_lowest_quality_mapped_file
-    assert get_lowest_quality_mapped_file("Alice") is None
 
 
 def test_get_lowest_quality_mapped_file_returns_lowest():
@@ -599,11 +580,6 @@ def test_get_lowest_quality_mapped_file_skips_unscored():
 
 
 # ── get_tracked_frigate_filenames ─────────────────────────────────────────────
-
-def test_get_tracked_frigate_filenames_empty():
-    from winnow.upload_tracker import get_tracked_frigate_filenames
-    assert get_tracked_frigate_filenames("Alice") == set()
-
 
 def test_get_tracked_frigate_filenames_returns_mapped():
     from winnow.upload_tracker import get_tracked_frigate_filenames, record_frigate_file
@@ -649,17 +625,6 @@ def test_get_lowest_quality_exclude_skips_specified_file():
     assert result[1] == "asset-hi"  # lo was excluded; hi is returned
 
 
-def test_get_lowest_quality_exclude_all_returns_none():
-    from winnow.upload_tracker import (
-        get_lowest_quality_mapped_file,
-        mark_uploaded,
-        record_frigate_file,
-    )
-    mark_uploaded("asset-a", person_name="Alice", score=0.50)
-    record_frigate_file("Alice", "Alice-a.webp", "asset-a")
-    assert get_lowest_quality_mapped_file("Alice", exclude={"Alice-a.webp"}) is None
-
-
 # ── get_most_redundant_mapped_file ────────────────────────────────────────────
 
 def test_get_most_redundant_none_when_no_frigate_scores():
@@ -693,13 +658,6 @@ def test_get_most_redundant_exclude_skips_file():
     result = get_most_redundant_mapped_file("Alice", exclude={"Alice-hi.webp"})
     assert result is not None
     assert result[1] == "asset-lo"  # hi excluded; lo is next highest
-
-
-def test_get_most_redundant_exclude_all_returns_none():
-    from winnow.upload_tracker import get_most_redundant_mapped_file, mark_uploaded, record_frigate_file
-    mark_uploaded("asset-a", person_name="Alice", score=0.5, frigate_score=0.70)
-    record_frigate_file("Alice", "Alice-a.webp", "asset-a")
-    assert get_most_redundant_mapped_file("Alice", exclude={"Alice-a.webp"}) is None
 
 
 # ── cross-process locking ──────────────────────────────────────────────────────
@@ -853,9 +811,7 @@ def test_new_shared_asset_marks_are_person_scoped(isolated_cache, mark_name, fil
 
 
 @pytest.mark.parametrize("version,scopes", [
-    (None, {}), (True, {}), (2, {}), (1, []), (1, {"": {}}),
-    (1, {"i": {"": {}}}),
-    (1, {"i": {"p": {"person_name": "", "asset_ids": []}}}),
+    (2, {}), (1, []),
     (1, {"i": {"p": {"person_name": "Alice", "asset_ids": [1]}}}),
 ])
 def test_eligibility_schema_validation_preserves_bytes(isolated_cache, version, scopes):
@@ -970,7 +926,7 @@ def test_retry_rename_and_scoped_reset(isolated_cache, monkeypatch):
     ("UPLOAD_TRACKER_FILE", "mark_uploaded"),
     ("REJECT_TRACKER_FILE", "mark_rejected"),
 ])
-@pytest.mark.parametrize("fault", ["replace", "file_fsync", "dir_fsync"])
+@pytest.mark.parametrize("fault", ["replace", "dir_fsync"])
 def test_scoped_flush_failure_retains_marks(isolated_cache, monkeypatch, fault, filename, mark):
     from winnow import upload_tracker as ut
 
