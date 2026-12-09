@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (upgrade notes)
 
+- Dependabot is removed (`.github/dependabot.yml`): its update branches lived only on the GitHub mirror and diverged it from Gitea, the canonical repo. GitHub vulnerability alerts stay on, without update PRs.
 - CI: a newer push or PR update cancels the older queued or running test run on the same ref (workflow `concurrency`), so superseded commits no longer hold the shared runner; release and publish workflows queue instead of cancelling.
 - **Exit status is now truthful**: `winnow`, `python -m winnow` and run-once containers exit `0` (clean), `2` (failures plus useful work), `1` (failures without useful work, or a configuration/read error), `130` (Ctrl-C/SIGINT) or `143` (SIGTERM). Previously a run exited `0` even when uploads failed. Scheduled containers log a nonzero run and keep running. See "Exit status and dry run" in the README.
 - **`DRY_RUN=true` is a real read-only preview**: it never resets, merges, persists counts, stages, uploads or writes a log file, including when set only in `.env`, and never loads the face model.
