@@ -446,3 +446,33 @@ def test_dry_run_selection_never_initializes_model(selection_scenario, monkeypat
         result = jobs.auto_configure(people, dry_run=True)
     assert len(result) == 1
     assert modes == (["load", "smart"] if loaded else ["time"])
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+@pytest.mark.parametrize("outcome", ["selected", "failed", "too_few", "deduplicated"])
+def test_person_names_are_not_markup(selection_scenario, monkeypatch, capsys, interactive, outcome):
+    from winnow.selection_errors import SelectionReadError
+
+    name, jobs = "[/b] Bob", selection_scenario.jobs
+    people = [{"id": "p1", "name": name}]
+    if outcome == "failed":
+        selection_scenario.state.all_failed = {"p1"}
+        with pytest.raises(SelectionReadError):
+            selection_scenario.run(interactive, people)
+    else:
+        if outcome == "too_few":
+            jobs.Config.MIN_FACE_COUNT = 9
+        if outcome == "deduplicated":
+            monkeypatch.setattr(jobs, "filter_already_uploaded", lambda ids, **k: [])
+        jobs._show_preview(selection_scenario.run(interactive, people))
+    assert name in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_person_name_at_cap_is_not_markup(selection_scenario, monkeypatch, capsys, replace):
+    name, jobs = "[/b] Bob", selection_scenario.jobs
+    jobs.Config.MAX_AUTO_IMAGES = 0
+    jobs.Config.QUALITY_REPLACEMENT = replace
+    monkeypatch.setattr(jobs, "select_diverse_assets", lambda *a, **k: [])
+    assert jobs.auto_configure([{"id": "p1", "name": name}]) == []
+    assert name in capsys.readouterr().out

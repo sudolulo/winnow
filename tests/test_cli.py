@@ -734,3 +734,85 @@ def test_losing_every_known_name_is_an_error_not_a_clean_run(monkeypatch, offlin
     monkeypatch.setattr(cli, "get_people", lambda: people)
     monkeypatch.setattr(cli, "auto_configure", lambda *a, **k: [])
     assert cli.run_once().errors == (["no_named_people"] if tracked else [])
+
+
+# --- Configuration errors, people filters and untrusted names -----------------
+
+@pytest.mark.parametrize("name", ["DRY_RUN", "VERBOSE", "RETRY_REJECTED", "FORCE_CPU", "MERGE_DUPLICATE_PEOPLE"])
+def test_boolean_typo_stops_before_any_service_call(monkeypatch, offline_cli, capsys, name):
+    monkeypatch.setenv(name, "ture")
+    monkeypatch.setattr(cli, "get_face_settings", lambda: pytest.fail("Frigate read"))
+    monkeypatch.setattr(cli, "get_people", lambda: pytest.fail("Immich read"))
+    assert cli.main() == 1
+    out = capsys.readouterr().out
+    assert "Configuration Error" in out and name in out
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+@pytest.mark.parametrize("variable,value", [("SKIP_PEOPLE", "alice"), ("ONLY_PEOPLE", "BOB")])
+def test_excluded_people_are_never_merged(monkeypatch, offline_cli, interactive, variable, value):
+    offline_cli.MERGE_DUPLICATE_PEOPLE = True
+    monkeypatch.setenv(variable, value)
+    people = [{"id": "a1", "name": "Alice", "assetCount": 4}, {"id": "a2", "name": "Alice ", "assetCount": 2},
+              {"id": "b1", "name": "Bob", "assetCount": 4}, {"id": "b2", "name": "Bob", "assetCount": 2}]
+    merges, configured = [], []
+
+    def merge(survivor, absorbed):
+        merges.append((survivor, absorbed))
+        return True
+
+    monkeypatch.setattr(cli, "get_face_settings", lambda: (None, 0.9))
+    monkeypatch.setattr(cli, "merge_people", merge)
+    monkeypatch.setattr(cli, "get_people", lambda: [p for p in people if not merges or p["id"] != "b2"])
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: interactive))
+    monkeypatch.setattr(cli, "interactive_configure" if interactive else "auto_configure",
+                        lambda selected, **k: configured.extend(p["id"] for p in selected) or [])
+    assert cli.main() == 0
+    assert merges == [("b1", ["b2"])]
+    assert configured == ["b1"]
+
+
+ODD_NAME = "[/b] Bob"
+
+
+@pytest.mark.parametrize("merge", [None, True, False, "uncounted"])
+def test_duplicate_names_are_not_markup(monkeypatch, offline_cli, capsys, merge):
+    offline_cli.MERGE_DUPLICATE_PEOPLE = merge is not None
+    count = None if merge == "uncounted" else 3
+    monkeypatch.setattr(cli, "fetch_person_asset_count", lambda pid: count)
+    monkeypatch.setattr(cli, "merge_people", lambda *a: merge)
+    monkeypatch.setattr(cli, "get_people", lambda: [])
+    cli._handle_duplicate_people([{"id": "[/a]", "name": ODD_NAME}, {"id": "[/c]", "name": ODD_NAME}])
+    assert ODD_NAME in capsys.readouterr().out
+
+
+def test_tracked_names_are_not_markup(monkeypatch, offline_cli, capsys):
+    monkeypatch.setattr(cli, "get_person_summary", lambda: {ODD_NAME: {"uploaded": 1, "rejected": 0}})
+    monkeypatch.setattr(cli, "reset_person", lambda name: None)
+    monkeypatch.setattr(cli, "get_people", lambda: [])
+    monkeypatch.setenv("RESET_PERSON", ODD_NAME)
+    assert cli.run_once().errors == ["no_named_people"]
+    assert capsys.readouterr().out.count(ODD_NAME) == 2
+
+    monkeypatch.setattr(cli, "find_by_crop_dimension", lambda size: [{
+        "person": ODD_NAME, "width": 112, "height": 112, "asset_id": "a", "frigate_filename": "[/x].webp"}])
+    assert cli._handle_trace_crop("112") == 0
+    out = capsys.readouterr().out
+    assert ODD_NAME in out and "[/x].webp" in out
+
+
+def test_console_log_messages_are_not_markup(monkeypatch, capsys):
+    import logging
+
+    from winnow import log_config
+
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    root.handlers = []
+    try:
+        log_config.setup_logging(file_output=False)
+        logging.getLogger("winnow.test").warning("%s and [red]Al[/red]", ODD_NAME)
+    finally:
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)
+    assert f"{ODD_NAME} and [red]Al[/red]" in capsys.readouterr().out
