@@ -939,3 +939,16 @@ def test_without_stop_scope_cancellation_is_absent(traced_upload):
     run = executor.upload_to_frigate([traced_upload.job])
     assert [t for t in traced_upload.trace if t[0] == "post"] == [("post", _REGISTER, 503), ("post", _REGISTER, 200)]
     assert _assets(run) == [("person", "a", "uploaded", "http_accepted")]
+
+
+@pytest.mark.parametrize("status, message, permanent", [
+    (400, "No face was detected.", True),
+    (400, "Face recognition is not enabled.", False),
+    (500, "Could not process request. Try restarting Frigate.", False),
+])
+def test_only_a_missing_face_permanently_rejects_the_photo(traced_upload, status, message, permanent):
+    traced_upload.statuses.extend([(status, message)] * 2)
+    run = executor.upload_to_frigate([traced_upload.job])
+    assert (("reject", "a") in traced_upload.trace) is permanent
+    ((_, _, result, _),) = _assets(run)
+    assert result == ("permanent_rejection" if permanent else "retryable_failure")

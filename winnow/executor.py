@@ -847,10 +847,12 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                                     f"    [red]✗ {fname}: HTTP {resp.status_code} (after {max_retries} attempts)[/red]"
                                 )
                                 full_body = resp.text
+                                # Only a verdict on the photo itself is permanent. "Face recognition is
+                                # not enabled" (400) and "Could not process request. Try restarting
+                                # Frigate" (500) describe Frigate, so those photos are retried.
                                 _is_permanent = (
-                                    (resp.status_code == 400 and "face" in full_body.lower())
+                                    (resp.status_code == 400 and "no face" in full_body.lower())
                                     or resp.status_code == 422
-                                    or (resp.status_code == 500 and "could not process" in full_body.lower())
                                 )
                                 if _is_permanent:
                                     outcome.record(
