@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Rejected photos no longer come back through the fallback**: when no photo could be embedded, the time-spread fallback could pick photos that had just failed the quality checks. They are now left out.
 - **Immich v4 support**: structured search was enabled for exactly v3.4.2, so v4 servers fell back to the deprecated flat search. It is now used on every stable release from v3.4.2.
 - **`MERGE_DUPLICATE_PEOPLE` never worked on current Immich**: winnow sent `PUT`, but the endpoint is `POST`. It now uses `POST /people/merge` (or `POST /people/{id}/merge` before v3.2.1) and checks the per-person results, which Immich returns with status 200 even when a merge fails.
 - **The largest duplicate is really the largest**: Immich's people list has no asset counts, so the surviving record was arbitrary. Counts now come from the statistics endpoint, and a group whose counts cannot be read is never merged.
