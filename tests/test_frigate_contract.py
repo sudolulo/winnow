@@ -1,4 +1,4 @@
-"""Frigate v0.18.3 contract: https://github.com/blakeblackshear/frigate/blob/v0.18.3/frigate/api/classification.py"""
+"""Frigate v0.18.4 contract: https://github.com/blakeblackshear/frigate/blob/v0.18.4/frigate/api/classification.py"""
 
 import pytest
 import requests
@@ -82,3 +82,25 @@ def test_delete_posts_exact_ids(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0] == ("POST", "http://frigate.test/api/faces/A%20B/delete")
     assert calls[0][1]["json"] == {"ids": ["a.webp", "b.webp"]}
+
+
+def _frigate(monkeypatch, listing):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    monkeypatch.setattr(
+        frigate_api, "request_same_origin",
+        lambda method, url, **k: Response(listing if method == "GET" else {"success": True}),
+    )
+
+
+@pytest.mark.parametrize("name, folder", [("Ann ", "Ann"), ("A/B", "AB"), ("J.R.", "J.R")])
+def test_files_are_found_under_the_folder_name_frigate_cleans(monkeypatch, name, folder):
+    # Folders made by older Frigate versions keep the raw name, so both are read.
+    _frigate(monkeypatch, {folder: ["new.webp"], name: ["old.webp"], "train": []})
+    assert sorted(frigate_api.get_frigate_person_files(name)) == ["new.webp", "old.webp"]
+
+
+@pytest.mark.parametrize("still_listed, deleted", [(["old.webp"], False), ([], True)])
+def test_delete_is_confirmed_when_frigate_cleans_the_name(monkeypatch, still_listed, deleted):
+    # Frigate answers 200 even when the file is in the raw-named folder it cannot reach.
+    _frigate(monkeypatch, {"Ann ": still_listed})
+    assert frigate_api.delete_frigate_person_files("Ann ", ["old.webp"]) is deleted

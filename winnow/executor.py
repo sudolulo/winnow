@@ -23,6 +23,9 @@ from .frigate_api import (
     get_frigate_version,
     recognize_face,
 )
+from .frigate_api import (
+    person_files as listed_person_files,
+)
 from .http import RunCancelled, check_stop, request_same_origin
 from .identity import instance_key
 from .image_processing import process_face_mode
@@ -555,7 +558,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
             # relying solely on the Frigate score as a proxy signal.
             try:
                 _snapshot = (
-                    all_frigate_files.get(name, []) if all_frigate_files is not None
+                    listed_person_files(all_frigate_files, name) if all_frigate_files is not None
                     else get_frigate_person_files(name)
                 )
                 if _snapshot is None:

@@ -5,6 +5,7 @@ import math
 import os
 
 import requests  # noqa: F401 — shared transport seam patched by offline tests.
+from pathvalidate import sanitize_filename
 
 from .http import request_same_origin
 
@@ -88,6 +89,16 @@ def get_frigate_face_counts() -> dict[str, int] | None:
     return {name: len(files) for name, files in all_files.items()}
 
 
+def person_files(listing: dict[str, list[str]], person_name: str) -> list[str]:
+    """Files for a person in a Frigate listing.
+
+    Frigate cleans the name (trailing spaces, reserved characters) before using
+    it as a folder; older versions kept it as sent, so both folders are read.
+    """
+    folders = dict.fromkeys((person_name, sanitize_filename(person_name)))
+    return [f for folder in folders for f in listing.get(folder, [])]
+
+
 def get_frigate_person_files(person_name: str) -> list[str] | None:
     """Return the list of training filenames for a person in Frigate.
 
@@ -97,7 +108,7 @@ def get_frigate_person_files(person_name: str) -> list[str] | None:
     data = get_all_frigate_person_files()
     if data is None:
         return None
-    return data.get(person_name, [])
+    return person_files(data, person_name)
 
 
 def recognize_face(file_path: str, *, filename: str | None = None) -> tuple[str | None, float] | None:
@@ -174,6 +185,13 @@ def delete_frigate_person_files(person_name: str, filenames: list[str]) -> bool:
             timeout=10,
         )
         if resp.ok:
+            if sanitize_filename(person_name) != person_name:
+                # Frigate reports success even if the files are in a raw-named
+                # folder that its cleaned path cannot reach.
+                remaining = get_frigate_person_files(person_name)
+                if remaining is None or set(remaining) & set(filenames):
+                    logger.warning("Frigate did not confirm deleting files for %s", person_name)
+                    return False
             logger.debug("Deleted %s Frigate file(s) for %s", len(filenames), person_name)
             return True
         if resp.status_code == 404:
