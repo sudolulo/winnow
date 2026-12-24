@@ -35,7 +35,7 @@ Immich library
    • Grayscale / infrared (channel similarity)
    • Over- or underexposed
    • Low detection confidence
-   • Face crops below minimum pixel size
+   • Faces below the minimum pixel size in the original image
       │
       ▼
 4. Compute embeddings from the same preview thumbnails
