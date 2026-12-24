@@ -248,7 +248,7 @@ def _execute_jobs(jobs: list[dict], outcome: RunOutcome) -> None:
                 continue
             person_id = person.get("id")
 
-            job_task = progress.add_task(f"Processing {name}...", total=len(assets))
+            job_task = progress.add_task(f"Processing {escape(name)}...", total=len(assets))
             person_fd = None
             job["asset_map"] = {}
             job["score_map"] = {}
@@ -558,14 +558,14 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
             parts = [int(x) for x in _frigate_version.lstrip("v").split("-")[0].split(".") if x.isdigit()]
             if len(parts) >= 2 and (parts[0], parts[1]) < (0, 16):
                 rprint(
-                    f"  [yellow]⚠  Frigate {_frigate_version} detected — "
+                    f"  [yellow]⚠  Frigate {escape(_frigate_version)} detected — "
                     "face training API requires v0.16+. Uploads may fail.[/yellow]"
                 )
         except Exception:
             pass
 
     rprint("\n[bold cyan]📤 Uploading to Frigate[/bold cyan]")
-    rprint(f"  Target: [dim]{frigate_url}[/dim]")
+    rprint(f"  Target: [dim]{escape(frigate_url)}[/dim]")
 
     # Build a mapping of output filenames → Immich asset IDs
     # from the asset_map stored on each job during execute_jobs()
@@ -609,7 +609,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
             # URL-encode the name for the API (handles spaces, special chars)
             encoded_name = quote(name, safe="")
             if " " in name:
-                progress.console.print(f"  ℹ️  URL-encoded name for Frigate API: '{name}' → '{encoded_name}'")
+                progress.console.print(f"  ℹ️  URL-encoded name for Frigate API: '{escape(name)}' → '{encoded_name}'")
 
             try:
                 person_fd = _open_person_dir(Config.OUTPUT_DIR, name)
@@ -624,10 +624,10 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
             person_files = sorted(asset_map.keys())
 
             if not person_files:
-                progress.console.print(f"  [dim]⏭️  {name}: no images found[/dim]")
+                progress.console.print(f"  [dim]⏭️  {escape(name)}: no images found[/dim]")
                 continue
 
-            progress.console.print(f"  📁 {name}: uploading {len(person_files)} image(s)...")
+            progress.console.print(f"  📁 {escape(name)}: uploading {len(person_files)} image(s)...")
             person_uploaded = 0
             person_failed = 0
 
@@ -649,7 +649,9 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                 if listing is None:
                     # Without a listing winnow cannot tell whose faces are enrolled, nor
                     # map an upload, which would then stay outside the cap.
-                    progress.console.print(f"  [yellow]⏭  {name}: Frigate's faces could not be listed[/yellow]")
+                    progress.console.print(
+                        f"  [yellow]⏭  {escape(name)}: Frigate's faces could not be listed[/yellow]"
+                    )
                     for fname in person_files:
                         outcome.record(
                             person_id, asset_map.get(fname), RETRYABLE_FAILURE, "frigate_unavailable", name=name,
@@ -663,14 +665,15 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                 if stale:
                     remove_frigate_files_batch(name, list(stale))
                     progress.console.print(
-                        f"  [dim]{name}: cleared {len(stale)} stale mapping(s)"
+                        f"  [dim]{escape(name)}: cleared {len(stale)} stale mapping(s)"
                         " (file(s) no longer in Frigate)[/dim]"
                     )
                 effective_count = get_tracked_frigate_file_count(name)
                 quality_replacement = job.get("config", {}).get("quality_replacement", False)
                 if Config.ENABLE_FRIGATE_SCORES and effective_count == 0:
                     progress.console.print(
-                        f"  [dim]{name}: first run — Frigate diversity scoring will apply from the next run[/dim]"
+                        f"  [dim]{escape(name)}: first run — Frigate diversity scoring will apply"
+                        " from the next run[/dim]"
                     )
                 person_has_fscores: bool = has_frigate_scores(name)
                 may_upload = effective_count < Config.MAX_AUTO_IMAGES or quality_replacement
@@ -882,7 +885,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                         cmp_op = "<" if using_fscore else ">"
                         progress.console.print(
                             f"    🔄 {fname}: {score_label} {candidate_score:.3f} {cmp_op} {target_score:.3f},"
-                            f" replacing {target_frigate_file}{better_note}"
+                            f" replacing {escape(target_frigate_file)}{better_note}"
                         )
 
                     # Listed right before sending, so that a face someone adds during
@@ -1002,11 +1005,11 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
             # Per-person summary
             if person_failed == 0:
                 progress.console.print(
-                    f"  ✅ {name}: {person_uploaded}/{person_uploaded} uploaded"
+                    f"  ✅ {escape(name)}: {person_uploaded}/{person_uploaded} uploaded"
                 )
             else:
                 progress.console.print(
-                    f"  ⚠️  {name}: {person_uploaded} succeeded, {person_failed} failed"
+                    f"  ⚠️  {escape(name)}: {person_uploaded} succeeded, {person_failed} failed"
                 )
 
         # Release the last person's staging handles inside the boundary so a
