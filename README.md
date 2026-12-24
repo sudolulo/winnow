@@ -301,27 +301,34 @@ When run with a terminal attached, winnow starts an interactive session: select 
 
 ## Requirements
 
-### Working-tree compatibility refresh
+- **Immich** v1.106 or later. The API calls are checked against the v3.4.2 and v4.0.1 sources.
+- **Frigate** v0.16 or later with face recognition enabled. The API calls are checked against the v0.18.4 source.
+- **Python** 3.13 for a local install (the Docker images include it).
+- **GPU** recommended: NVIDIA (CUDA), AMD (ROCm) or Intel (Arc / iGPU via OpenVINO).
 
-Media acquisition streams to a temporary file instead of retaining unrestricted response bodies. Images are normalized once for EXIF orientation and converted to RGB; multi-frame content is unsupported. Known video assets are excluded before image acquisition. Selection uses two workers and two-item batches, closes returned thumbnails/crops on success and failure, and emits at most one candidate per source ID within one person's pool. The two-returned-thumbnail bound is not a process-memory limit: decoder copies, crops, arrays and model allocations are additional.
+Older versions in these ranges are expected to work but are not tested individually.
 
-Resource, transport and decode failures remain nonpermanent. The existing preview-only invalid-content rejection rule is retained for an unidentifiable successful response; original/full-resolution failures do not introduce a new permanent exclusion. Large or unsupported originals may use one preview fallback. Limit settings must be positive integers; lowering them can skip otherwise usable inputs. These changes do not prove that downloaded bytes match Immich's detector generation or fix edited/RAW coordinate correspondence. No tracker migration or retraining is required; rolling source back removes these resource protections, not prior remote effects.
+People must be named in Immich. If Immich has no named people but winnow has handled some before, for example after Immich rebuilt its face data, the run fails and asks you to name them again.
 
-The current refresh is unreleased. Its HTTP adapter restricts redirects to the configured scheme, host, effective port and base path: GET requests follow at most three redirects, while mutations are never automatically forwarded to another URL. Transport diagnostics omit raw exception text and response bodies; malformed Frigate listings and recognition scores are treated as unavailable rather than reliable state.
+---
 
-Offline source-derived fixtures cover Frigate v0.18.3 API shapes. These checks are not live-server, recognition-accuracy, hardware or whole-version-interval validation. Existing caller registration retries, filename attribution, replacement and reset behavior remain unchanged, including their documented risks. This HTTP restriction does not establish remote file ownership or transactional safety.
+## Behaviour Details
 
-The people-read refresh enumerates bounded pages instead of silently truncating at the first response. Valid empty results remain a no-op; inaccessible, malformed or interrupted required reads return a nonzero CLI status, and diagnostic partial assets are never submitted for processing. Post-merge re-fetch failures no longer fall back to a stale pre-merge list. Existing merge requests and duplicate-selection policy are unchanged. These read/error changes introduce no tracker migration; source rollback restores the old silent-failure risk and cannot undo remote effects.
+### Photo selection
 
-On stable Immich v3.4.2 and later, candidate search uses structured image/timeline/non-trashed/date filters and opaque cursor pagination. Unknown versions or unsuccessful public version discovery retain legacy search. `MIN_FACE_COUNT` keeps its historical tagged-asset observation semantics: if filtered candidates do not reach a positive threshold, automatic mode performs an additional bounded legacy read for eligibility only. Those observation assets never enter selection; this can add read cost but does not broaden training candidates. Counts are bounded observations, not exact server-wide totals.
+- Only the named person's own face box is used. If it is missing or ambiguous, the photo is skipped, reported and retried on the next run.
+- Videos and multi-frame images are skipped.
+- If an original is too large or cannot be decoded, winnow uses the rendition Immich generated.
+- `MIN_FACE_COUNT` counts tagged photos before the date filter.
+- Embeddings are recomputed on every run. The on-disk cache is currently bypassed, and old cache files are left alone.
 
-Automatic mode now persists the observed Frigate training-image counts for all people in one locked tracker read/update/save instead of one full tracker rewrite per person, and skips the write entirely when no stored count changed. The same single count lookup, persistence-before-summary order and capacity decisions are kept; an unavailable lookup still persists nothing. This is a performance change only: it does not infer file ownership, reconcile mappings or change capacity, replacement, retry or reset behavior, and introduces no tracker migration. Dry runs never persist these counts (see below).
+### Network requests
 
-Selection now uses the exact target person's face data for every candidate before any selection branch. Missing, malformed or ambiguous target data (and an unusable target crop) never falls back to another person's face, the first face or the whole photo; the asset is skipped and reported by asset ID and bounded reason. These target-enrichment failures are visible and retryable on the next run, never permanent rejections.
+Redirects are followed only for reads, at most three times, and only within the configured server address. Logs leave out response bodies and raw error text.
 
-#### Exit status and dry run
+### Exit status and dry run
 
-Every run ends with a bounded outcome summary (per-asset statuses `staged`, `uploaded`, `skipped`, `retryable_failure`, `permanent_rejection`, `failure`, plus person- and run-level failure reasons; IDs are truncated and escaped, and no exception text is reported) and an exit status:
+Every run ends with a summary of what was staged, uploaded, skipped, rejected or failed, and one of these exit statuses:
 
 | Status | Meaning |
 | :--- | :--- |
@@ -331,20 +338,16 @@ Every run ends with a bounded outcome summary (per-asset statuses `staged`, `upl
 | `130` | Interrupted with Ctrl-C (or SIGINT to `winnow-runner`). |
 | `143` | `winnow-runner` stopped by SIGTERM (for example `docker stop`). |
 
-`uploaded` means Frigate returned HTTP 200 for the registration request. It is observed acceptance, **not** durable ownership: a later tracker write, flush or filename-mapping failure is reported alongside the acceptance (status `2`) without re-uploading, and the file may still be unmapped or later changed outside winnow. Failed downloads, failed replacement deletes, unsafe or unreadable staged crops, tracker lock/flush failures and Frigate rejections are failures, not clean no-ops. `python -m winnow` and the `winnow` command exit with this status. In the container, run-once mode (`CRON_SCHEDULE` unset) exits with it; in scheduled mode a nonzero run is logged and the scheduler keeps running. Without a terminal (or with `AUTO_MODE=true`), and in any dry run, missing configuration exits `1` instead of prompting. `winnow --help` and `TRACE_CROP_SIZE` need no credentials, contact no service and write no log file.
+`uploaded` means Frigate accepted the image. If winnow then fails to record it, the run reports both and does not upload it again in that run. In scheduled mode a failed run is logged and the schedule continues.
 
-`DRY_RUN=true` is decided before anything mutates: `RESET_PERSON` is ignored, duplicate names are never merged in Immich (only the largest duplicate is previewed, with the skipped IDs shown), observed Frigate counts are not persisted, the embedding cache is not written, no crops are staged, nothing is uploaded and no log file is written. A dry run is still not free: it reads Immich people and assets, performs target-face lookups and may download bounded preview images. It never downloads or initializes the face model; smart (embedding) preview runs only when the model is already loaded in the same process, otherwise the preview says so and uses time-spread selection. A dry run exits `0` when clean and `1` when selection hit failures.
+`DRY_RUN=true` changes nothing in Immich, Frigate or the tracker, and writes no crops or log file. It ignores `RESET_PERSON` and never merges people. It still reads Immich and may download previews. It does not load the face model, so the preview usually picks photos spread over time instead of by embedding.
 
-Remaining risks, unchanged by this reporting (remote custody/replacement redesign is deliberately deferred): ambiguous registration retries can duplicate a Frigate file; timestamp/set-difference filename attribution can misassociate files when something else writes to Frigate; reset can lose mappings when a Frigate delete fails; an exhausted replacement retry restores a count for a file that was already deleted; nothing prevents two overlapping runs. Source rollback removes this reporting and the dry-run guard, not remote merges, deletions or uploads; no persisted state format changed.
+### Known limitations
 
-The on-disk embedding cache is bypassed unless a source-backed revision identity for the exact face crop exists, which the runtime does not yet provide: Immich's detector-preview generation relation to current media remains unresolved. Embeddings are therefore recomputed each run (extra compute cost); existing old cache files are left untouched and never read or deleted. This change makes no recognition-accuracy claim.
-
-The following are the historical advertised requirements, not a newly verified compatibility interval:
-
-- **Immich** v1.106+
-- **Frigate** v0.16+
-- **GPU** recommended: NVIDIA (CUDA), AMD (ROCm), or Intel (Arc / iGPU via OpenVINO)
-- **Python** 3.13+
+- Do not run two instances at once. Nothing prevents a manual run from overlapping a scheduled one.
+- Frigate does not return the filename of an upload, so winnow works it out from the folder listing. If something else adds faces for the same person at the same moment, those uploads stay unmapped and cannot be replaced later.
+- If Frigate accepts an upload but the response is lost, the retry can create a duplicate.
+- `RESET_PERSON` clears the tracker even if Frigate fails to delete the files. Remove those files in Frigate's UI.
 
 ---
 
