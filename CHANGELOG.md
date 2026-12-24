@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Major dependency upgrades**: InsightFace 2.2, OpenCV 5.1, croniter 8.0.1 and, for the CPU image only, ONNX Runtime 1.32.0. On the InsightFace sample, detections match the previous versions and aligned crops differ by at most 2 of 255 levels.
 - **Frigate scores no longer go missing mid-run**: Frigate discards its face model after every upload or deletion, so later crops lost their score. All of a person's crops are now scored before the first upload, and winnow waits up to 30 seconds per person if Frigate is still rebuilding.
 - **Several faces assigned to one person is a skip, not a failure**: such photos are still reported as `target_ambiguous` but no longer make the run exit nonzero.
 - **Leaner test suite**: removed tests that pinned workflow and Dockerfile text, tested the workflow checker against its own mutations, or repeated the same contract over many inputs (925 to 692 tests). The real wheel build and smoke stay in the quality gate, which no longer re-checks them through pytest skips. `scripts/benchmark.py` usage now runs it from a checkout (it is not in the image).
