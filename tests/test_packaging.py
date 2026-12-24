@@ -126,6 +126,10 @@ CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         ("gpu", None, "libcudart.so.13: cannot open shared object file", CUDA12_LIBS, 1),
         ("gpu", CUDA_PROVIDERS, None, [n for n in CUDA12_LIBS if n != "libcudnn.so.9"], 1),
         ("cpu", ["CPUExecutionProvider"], None, [], 0),
+        ("rocm", ["MIGraphXExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"], None, [], 0),
+        ("rocm", ["AzureExecutionProvider", "CPUExecutionProvider"], None, [], 1),
+        ("intel", ["OpenVINOExecutionProvider", "CPUExecutionProvider"], None, [], 0),
+        ("intel", ["AzureExecutionProvider", "CPUExecutionProvider"], None, [], 1),
     ],
 )
 def test_inference_stack_check(tmp_path, variant, providers, ort_error, loadable, code):
