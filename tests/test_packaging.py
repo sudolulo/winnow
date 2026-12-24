@@ -146,6 +146,21 @@ def test_nvidia_required_dirs_match_gpu_extra():
     assert "for name in " + " ".join(REQUIRED_NVIDIA) + "; do" in script
 
 
+def test_runtime_image_has_winnow_on_path_and_timezone_data():
+    runtime = DOCKERFILE.read_text().split(" AS runtime\n", 1)[1]
+    assert re.search(r'^ENV PATH="?/app/\.venv/bin:\$\{?PATH', runtime, re.M)
+    assert re.search(r"apt-get install[^&]*\btzdata\b", runtime)
+
+
+def test_default_compose_file_is_scheduled_not_a_restart_loop():
+    from croniter import croniter
+
+    compose = (ROOT / "compose.yml").read_text()
+    assert re.search(r"^    restart: unless-stopped$", compose, re.M)
+    schedules = re.findall(r"^      - CRON_SCHEDULE=(.*?)(?:\s+#.*)?$", compose, re.M)
+    assert len(schedules) == 1 and croniter.is_valid(schedules[0])
+
+
 # ---- NVIDIA linker registration ----------------------------------------------------------
 
 

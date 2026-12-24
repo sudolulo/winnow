@@ -125,7 +125,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
     python3.13 python3.13-venv \
-    libgl1 libglib2.0-0 libxext6 \
+    libgl1 libglib2.0-0 libxext6 tzdata \
     && apt-get purge -y --auto-remove curl gnupg software-properties-common \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/python3.13 /usr/bin/python3
@@ -180,6 +180,8 @@ RUN groupadd -g 568 apps && useradd -u 568 -g apps -m -s /bin/bash appuser \
 WORKDIR /app
 USER appuser
 ENV INSIGHTFACE_HOME=/models/.insightface
+# So `docker exec -it winnow winnow` finds the console script.
+ENV PATH="/app/.venv/bin:${PATH}"
 
 # Local-only check of the runner's private status file (process identity,
 # fresh heartbeat, mode-appropriate phase); no service contact or model load.
