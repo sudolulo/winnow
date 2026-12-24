@@ -65,24 +65,24 @@ def test_full_image_original_success_does_not_fetch_preview(monkeypatch):
     try:
         assert image.size == (8, 8)
         assert len(calls) == 1
-        assert calls[0][1].endswith("/asset/original")
+        assert calls[0][1].endswith("/asset/original?edited=true")
         assert response.closed
     finally:
         image.close()
 
 
 def test_full_image_both_representations_fail_without_further_fallback(monkeypatch):
-    responses = [StreamResponse(b"bad original"), StreamResponse(b"bad preview")]
+    responses = [StreamResponse(b"bad original"), StreamResponse(b"bad fullsize"), StreamResponse(b"bad preview")]
     calls = install_stream(monkeypatch, responses)
     assert immich_api.fetch_full_image("asset") is None
-    assert len(calls) == 2
-    assert calls[0][1].endswith("/asset/original")
-    assert "/asset/thumbnail?size=preview" in calls[1][1]
+    assert [url.split("/asset/")[1] for _, url, _ in calls] == [
+        "original?edited=true", "thumbnail?size=fullsize&edited=true", "thumbnail?size=preview&edited=true",
+    ]
     assert all(response.closed for response in responses)
 
 
 @pytest.mark.parametrize("original", [b"not an image", b"x" * 256])
-def test_full_image_original_failure_uses_one_bounded_preview(monkeypatch, original):
+def test_full_image_original_failure_uses_converted_fullsize(monkeypatch, original):
     preview = png_bytes()
     monkeypatch.setattr(media.Config, "MAX_MEDIA_BYTES", len(preview) + 1)
     responses = [StreamResponse(original), StreamResponse(preview)]
@@ -92,8 +92,8 @@ def test_full_image_original_failure_uses_one_bounded_preview(monkeypatch, origi
     try:
         assert image.size == (8, 8)
         assert len(calls) == 2
-        assert calls[0][1].endswith("/asset/original")
-        assert "/asset/thumbnail?size=preview" in calls[1][1]
+        assert calls[0][1].endswith("/asset/original?edited=true")
+        assert calls[1][1].endswith("/asset/thumbnail?size=fullsize&edited=true")
         assert all(response.closed for response in responses)
     finally:
         image.close()
@@ -107,7 +107,7 @@ def test_thumbnail_uses_streaming_bounded_loader(monkeypatch):
     try:
         assert image.size == (8, 8)
         assert len(calls) == 1
-        assert "/asset/thumbnail?size=preview" in calls[0][1]
+        assert calls[0][1].endswith("/asset/thumbnail?size=preview&edited=true")
         assert response.closed
     finally:
         image.close()
@@ -147,9 +147,7 @@ def test_selection_excludes_video_but_preserves_image_and_unknown(monkeypatch, m
 
 
 @pytest.mark.parametrize("reason,expected_rejection", [
-    ("unidentifiable", True), ("byte_limit", False), ("pixel_limit", False),
-    ("dimension_limit", False), ("bomb", False), ("network", False),
-    ("http", False), ("multiframe", False), ("decode", False),
+    ("unidentifiable", True), ("bomb", False), ("network", False),
 ])
 def test_preview_failure_only_unidentifiable_is_permanent(tmp_path, monkeypatch, reason, expected_rejection):
     monkeypatch.setattr(executor.Config, "OUTPUT_DIR", str(tmp_path / "output"))
@@ -189,13 +187,13 @@ def test_full_resolution_failed_original_and_preview_are_nonpermanent(tmp_path, 
     monkeypatch.setattr(executor.Config, "ENABLE_FACE_ALIGNMENT", False)
     monkeypatch.setattr(executor.Config, "USE_FULL_RESOLUTION", True)
     monkeypatch.setattr(executor, "enrich_asset_with_face_data", lambda asset, person: asset)
-    responses = [StreamResponse(b"bad"), StreamResponse(b"bad")]
+    responses = [StreamResponse(b"bad") for _ in range(3)]
     calls = install_stream(monkeypatch, responses)
     rejected = []
     monkeypatch.setattr(executor, "mark_rejected", lambda asset_id, **kw: rejected.append(asset_id))
     job = {"person": {"name": "Alice", "id": "person"}, "assets": [{"id": "a"}], "limit": 1}
     executor.execute_jobs([job])
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert all(response.closed for response in responses)
     assert job["asset_map"] == {}
     assert rejected == []

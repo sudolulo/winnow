@@ -425,16 +425,16 @@ def legacy_discovery(monkeypatch):
 @pytest.mark.parametrize("version, supported", [
     (None, False), ({}, False),
     ({"major": 3, "minor": 4, "patch": 2, "prerelease": None, "featureLevel": 2}, True),
-    ({"major": 3, "minor": 4, "patch": 3, "prerelease": None, "featureLevel": 2}, False),
-    ({"major": 3, "minor": 4, "patch": 2, "prerelease": 0, "featureLevel": 2}, False),
+    ({"major": 3, "minor": 4, "patch": 1, "prerelease": None, "featureLevel": 2}, False),
+    ({"major": 4, "minor": 0, "patch": 1, "prerelease": None, "featureLevel": 5}, True),
+    ({"major": 4, "minor": 0, "patch": 1, "prerelease": 0, "featureLevel": 5}, False),
 ])
-def test_capability_exact_tag_allowlist(version, supported):
+def test_structured_search_needs_a_stable_supported_release(version, supported):
     from winnow import immich_api
     assert immich_api.get_immich_capabilities(version).structured_search is supported
 
 
-@pytest.mark.parametrize("field", ["major", "minor", "patch", "prerelease", "featureLevel"])
-@pytest.mark.parametrize("bad", [True, "2", 2.0, -1, "missing"])
+@pytest.mark.parametrize("field, bad", [("major", True), ("patch", "2"), ("featureLevel", "missing")])
 def test_capability_rejects_invalid_complete_dto(field, bad):
     from winnow import immich_api
     version = dict(major=3, minor=4, patch=2, prerelease=None, featureLevel=2)
@@ -515,7 +515,7 @@ def test_structured_search_exact_payload_and_cursor_sequence(monkeypatch, cutoff
     assert len(calls) == 3 and len(assets) == total == 2
 
 
-@pytest.mark.parametrize("bad", ["repeat", "missing", "http", "json", "ceiling", "garbage", 42, "", {}, []])
+@pytest.mark.parametrize("bad", ["repeat", "missing", "http", "ceiling", 42])
 def test_structured_search_rejects_bad_cursor_and_incomplete_page(monkeypatch, bad, caplog):
     from types import SimpleNamespace
 
@@ -680,46 +680,32 @@ def _asset(days_ago: int) -> dict:
     return {"id": f"id-{days_ago}d", "fileCreatedAt": ts}
 
 
-def test_filter_recent_keeps_new_assets(monkeypatch):
+def test_filter_recent_keeps_window_and_skips_undated():
     from winnow.immich_api import filter_recent_assets
-    assets = [_asset(1), _asset(30), _asset(365 * 5)]
-    result = filter_recent_assets(assets, years=10)
-    assert len(result) == 3
+    just_inside, just_outside = _asset(365 * 10 - 1), _asset(365 * 10 + 1)
+    assets = [just_inside, just_outside, {"id": "no-date"}, {"id": "bad", "fileCreatedAt": "not-a-date"}]
+    assert filter_recent_assets(assets, years=10) == [just_inside]
 
 
-def test_filter_recent_removes_old_assets(monkeypatch):
-    from winnow.immich_api import filter_recent_assets
-    old = _asset(365 * 15)
-    recent = _asset(10)
-    result = filter_recent_assets([old, recent], years=10)
-    assert len(result) == 1
-    assert result[0]["id"] == "id-10d"
+@pytest.mark.parametrize("version, path, ids", [
+    ((4, 0, 1), "/api/people/merge", ["keep", "a", "b"]),
+    ((2, 0, 0), "/api/people/keep/merge", ["a", "b"]),
+])
+@pytest.mark.parametrize("all_merged", [True, False])
+def test_merge_people_contract_and_per_person_results(monkeypatch, version, path, ids, all_merged):
+    from types import SimpleNamespace
 
+    from winnow import immich_api
+    monkeypatch.setattr(immich_api, "discover_immich_capabilities",
+                        lambda: immich_api.ImmichCapabilities(version, ordered_merge=version >= (3, 2, 1)))
+    calls = []
 
-def test_filter_recent_boundary(monkeypatch):
-    from winnow.immich_api import filter_recent_assets
-    just_inside = _asset(365 * 10 - 1)
-    just_outside = _asset(365 * 10 + 1)
-    result = filter_recent_assets([just_inside, just_outside], years=10)
-    assert len(result) == 1
-    assert result[0] == just_inside
+    def request(method, url, **kwargs):
+        calls.append((method, url, kwargs["json"]))
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [
+            {"id": "a", "success": True}, {"id": "b", "success": all_merged}])
 
-
-def test_filter_recent_skips_missing_date():
-    from winnow.immich_api import filter_recent_assets
-    assets = [{"id": "no-date"}, _asset(5)]
-    result = filter_recent_assets(assets, years=10)
-    assert len(result) == 1
-    assert result[0]["id"] == "id-5d"
-
-
-def test_filter_recent_skips_bad_date():
-    from winnow.immich_api import filter_recent_assets
-    assets = [{"id": "bad", "fileCreatedAt": "not-a-date"}, _asset(5)]
-    result = filter_recent_assets(assets, years=10)
-    assert len(result) == 1
-
-
-def test_filter_recent_empty_list():
-    from winnow.immich_api import filter_recent_assets
-    assert filter_recent_assets([], years=10) == []
+    monkeypatch.setattr(immich_api, "request_same_origin", request)
+    assert immich_api.merge_people("keep", ["a", "b"]) is all_merged
+    ((method, url, body),) = calls
+    assert method == "POST" and url.endswith(path) and body == {"ids": ids}

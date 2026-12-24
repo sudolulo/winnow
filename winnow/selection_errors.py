@@ -1,5 +1,12 @@
 """Bounded diagnostics for target-person selection failures."""
 
+from .outcomes import RETRYABLE_FAILURE, SKIPPED
+
+
+def target_failure_status(reason: str) -> str:
+    """One person on several faces of a photo is Immich data, not a failure: skip it."""
+    return SKIPPED if reason == "target_ambiguous" else RETRYABLE_FAILURE
+
 
 class TargetEnrichmentError(RuntimeError):
     """A candidate could not be enriched for the requested person."""

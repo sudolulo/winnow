@@ -16,6 +16,7 @@ from .selection_errors import TargetEnrichmentError
 logger = logging.getLogger(__name__)
 
 MAX_PAGES = 1000  # Safety limit for pagination
+PREVIEW_PATH = "thumbnail?size=preview&edited=true"
 
 
 class ApiReadError(RuntimeError):
@@ -32,15 +33,21 @@ class AssetReadError(ApiReadError):
 _MAX_ASSETS_PER_PERSON = 5000  # Stop fetching after this many — diversity pool is capped at 3000 anyway
 
 
+# Oldest release whose structured search contract was checked (the flat fields are deprecated).
+_STRUCTURED_SEARCH_SINCE = (3, 4, 2)
+# POST /people/merge replaced the deprecated POST /people/{id}/merge.
+_ORDERED_MERGE_SINCE = (3, 2, 1)
+
+
 @dataclass(frozen=True)
 class ImmichCapabilities:
     version: tuple[int, int, int] | None
     structured_search: bool = False
-    fullsize: bool = False
+    ordered_merge: bool = False
 
 
 def get_immich_capabilities(version: dict | None) -> ImmichCapabilities:
-    """Validate the complete raw version DTO before enabling an exact-tag feature."""
+    """Validate the complete raw version DTO before enabling version-gated features."""
     if not isinstance(version, dict):
         return ImmichCapabilities(None)
     for key in ("major", "minor", "patch", "featureLevel", "prerelease"):
@@ -52,7 +59,12 @@ def get_immich_capabilities(version: dict | None) -> ImmichCapabilities:
         if type(value) is not int or value < 0:
             return ImmichCapabilities(None)
     tag = (version["major"], version["minor"], version["patch"])
-    return ImmichCapabilities(tag, tag == (3, 4, 2) and version["prerelease"] is None)
+    stable = version["prerelease"] is None
+    return ImmichCapabilities(
+        tag,
+        structured_search=stable and tag >= _STRUCTURED_SEARCH_SINCE,
+        ordered_merge=stable and tag >= _ORDERED_MERGE_SINCE,
+    )
 
 
 def discover_immich_capabilities() -> ImmichCapabilities:
@@ -141,24 +153,53 @@ def get_people() -> list[dict]:
         raise ApiReadError("Failed to fetch people") from None
 
 
+def fetch_person_asset_count(person_id: str) -> int | None:
+    """Return Immich's asset count for a person, or None when it cannot be read.
+
+    /api/people no longer includes counts. Needs the person.statistics permission.
+    """
+    try:
+        resp = request_same_origin("GET",
+            f"{Config.IMMICH_URL}/api/people/{person_id}/statistics", origin=Config.IMMICH_URL,
+            headers=get_headers(), timeout=10,
+        )
+        resp.raise_for_status()
+        count = resp.json()["assets"]
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid asset count")
+        return count
+    except (requests.RequestException, KeyError, TypeError, ValueError) as e:
+        logger.warning("Could not read the asset count of person %s: %s", person_id, type(e).__name__)
+        return None
+
+
 def merge_people(survivor_id: str, merge_ids: list[str]) -> bool:
     """Merge duplicate people into survivor via Immich's merge endpoint.
 
-    The survivor (identified by survivor_id) absorbs all faces and assets
-    from the people in merge_ids, which are then removed from Immich.
+    The survivor absorbs all faces and assets from the people in merge_ids,
+    which are then removed from Immich. Immich answers 200 with a result per
+    person, so this returns True only when every merge_id was merged.
     """
+    if discover_immich_capabilities().ordered_merge:
+        path, ids = "merge", [survivor_id, *merge_ids]  # the first id is the target
+    else:
+        path, ids = f"{survivor_id}/merge", merge_ids
     try:
-        resp = request_same_origin("PUT",
-            f"{Config.IMMICH_URL}/api/people/{survivor_id}/merge", origin=Config.IMMICH_URL,
+        resp = request_same_origin("POST",
+            f"{Config.IMMICH_URL}/api/people/{path}", origin=Config.IMMICH_URL,
             headers={**get_headers(), "Content-Type": "application/json"},
-            json={"ids": merge_ids},
+            json={"ids": ids},
             timeout=30,
         )
         resp.raise_for_status()
-        return True
-    except requests.RequestException as e:
+        merged = {result["id"] for result in resp.json() if result["success"] is True}
+    except (requests.RequestException, KeyError, TypeError, ValueError) as e:
         logger.error("Failed to merge people into %s: %s", survivor_id, type(e).__name__)
         return False
+    if missing := set(merge_ids) - merged:
+        logger.error("Immich did not merge %s of %s people into %s", len(missing), len(merge_ids), survivor_id)
+        return False
+    return True
 
 
 def fetch_all_assets(
@@ -404,14 +445,16 @@ def fetch_face_data(asset_id: str, person_id: str | None = None) -> FaceData | N
 
 
 def fetch_full_image(asset_id: str, timeout: int = 60) -> Image.Image | None:
-    """Fetch full-resolution image from Immich, falling back to preview thumbnail.
+    """Fetch the full-resolution image from Immich, falling back to smaller renditions.
 
-    The /original endpoint may return HEIC, RAW, or video files that PIL
-    cannot open directly. In that case, we fall back to the JPEG thumbnail.
+    The /original endpoint may return HEIC or RAW files that PIL cannot open.
+    Immich's converted full-size image is tried next, then the preview.
+    edited=true matches /api/faces, whose boxes describe the edited image.
     """
     for path, request_timeout in (
-        ("original", timeout),
-        ("thumbnail?size=preview&format=JPEG", 30),
+        ("original?edited=true", timeout),
+        ("thumbnail?size=fullsize&edited=true", timeout),
+        (PREVIEW_PATH, 30),
     ):
         try:
             return download_image(

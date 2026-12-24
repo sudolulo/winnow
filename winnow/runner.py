@@ -17,6 +17,7 @@ not a run lease: overlapping manual and scheduled runs are not prevented, and
 nothing here journals or recovers remote work.
 """
 
+import errno
 import json
 import logging
 import math
@@ -318,7 +319,9 @@ class StatusWriter:
             finally:
                 os.close(dir_fd)
         except OSError as exc:
-            logger.error("Status write failed: %s", type(exc).__name__)
+            logger.error(
+                "Status write failed: %s (%s)", type(exc).__name__, errno.errorcode.get(exc.errno, "no errno"),
+            )
             self._error("status_write_failed")
 
     def write(
