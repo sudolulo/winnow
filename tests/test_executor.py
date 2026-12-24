@@ -382,7 +382,7 @@ def test_final_consumer_target_failure_is_diagnostic_not_rejection(staging_fixtu
     # The selection-phase carrier is not mutated; the executor reports through its outcome.
     assert job["selection_diagnostics"] == [earlier]
     assert _assets(run) == [
-        ("p", "bad", "retryable_failure", "target_ambiguous"),
+        ("p", "bad", "skipped", "target_ambiguous"),
         ("p", "good", "staged", "crop_published"),
     ]
     assert _person_errors(run) == []
@@ -629,9 +629,9 @@ def test_outcomes_preserve_legacy_remote_trace(traced_upload, monkeypatch, scena
         # freed slot (so the next candidate is still at cap and replaces again).
         expected = [
             *_BEGIN,
-            "recognize", ("delete", ["old.jpg"]), ("unmap", "old.jpg"),
+            "recognize", "recognize", ("delete", ["old.jpg"]), ("unmap", "old.jpg"),
             ("post", _REGISTER, 400), ("post", _REGISTER, 400), ("reject", "a"),
-            "recognize", ("delete", ["older.jpg"]), ("unmap", "older.jpg"),
+            ("delete", ["older.jpg"]), ("unmap", "older.jpg"),
             ("post", _REGISTER, 200), ("mark", "b"),
             *_FLUSH, ("reconcile", [("1.jpg", "b")]),
         ]
@@ -645,6 +645,41 @@ def test_outcomes_preserve_legacy_remote_trace(traced_upload, monkeypatch, scena
     assert trace == expected
     assert _assets(run) == outcome
     assert run.exit_code(upload_required=True) == status
+
+
+@pytest.mark.parametrize("match, uploaded", [
+    (("Bob", 0.95), False), (("Bob", 0.85), True), (("unknown", 0.95), True), (("alice", 0.95), True),
+])
+def test_confident_match_to_someone_else_is_not_uploaded(traced_upload, monkeypatch, match, uploaded):
+    monkeypatch.setattr(executor, "recognize_face", lambda *a, **k: match)
+    monkeypatch.setattr(executor, "get_face_settings", lambda: (True, 0.9))
+    monkeypatch.setattr(executor, "get_most_redundant_mapped_file", lambda *a, **k: None)
+    run = executor.upload_to_frigate([traced_upload.job])
+    # Never a rejection, so a later run can accept the photo.
+    assert not [t for t in traced_upload.trace if t[0] == "reject"]
+    assert _assets(run) == [
+        ("person", "a", "uploaded", "http_accepted") if uploaded
+        else ("person", "a", "skipped", "matches_other_person")
+    ]
+
+
+@pytest.mark.parametrize("not_ready, score", [(2, 0.4), (99, None)])
+def test_waits_a_bounded_time_for_frigate_to_rebuild_its_model(traced_upload, monkeypatch, not_ready, score):
+    calls, waits, marked = [], [], []
+
+    def recognize(*args, **kwargs):
+        calls.append(1)
+        if len(calls) <= not_ready:
+            raise executor.FrigateModelNotReady
+        return "Alice", 0.4
+
+    monkeypatch.setattr(executor, "recognize_face", recognize)
+    monkeypatch.setattr(executor, "wait_or_stop", waits.append)
+    monkeypatch.setattr(executor, "get_most_redundant_mapped_file", lambda *a, **k: None)
+    monkeypatch.setattr(executor, "mark_uploaded", lambda asset_id, **k: marked.append(k["frigate_score"]))
+    executor.upload_to_frigate([traced_upload.job])
+    assert waits == list(executor._MODEL_POLL_DELAYS[:not_ready])
+    assert marked == [score]
 
 
 def test_required_upload_failure_reports_upload_failed(traced_upload):
@@ -860,9 +895,9 @@ def test_stop_after_acceptance_completes_bookkeeping_then_stops(traced_upload, m
     _stop_after_post(traced_upload, monkeypatch, stop)
     with stop_scope(stop), pytest.raises(RunCancelled) as cancelled:
         executor.upload_to_frigate([traced_upload.job])
-    # The accepted response is marked and flushed; no next recognize/register and
-    # no reconciliation read is dispatched after the stop.
-    assert traced_upload.trace == [*_BEGIN, "recognize", ("post", _REGISTER, 200), ("mark", "a"), *_FLUSH]
+    # Both crops are scored first. The accepted response is marked and flushed; no
+    # next register and no reconciliation read is dispatched after the stop.
+    assert traced_upload.trace == [*_BEGIN, "recognize", "recognize", ("post", _REGISTER, 200), ("mark", "a"), *_FLUSH]
     assert _assets(cancelled.value.outcome) == [("person", "a", "uploaded", "http_accepted")]
 
 

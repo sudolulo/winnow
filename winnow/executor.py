@@ -16,17 +16,20 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 
 from .config import Config, get_headers
 from .frigate_api import (
+    FrigateModelNotReady,
     _get_frigate_url,
     delete_frigate_person_files,
     get_all_frigate_person_files,
+    get_face_settings,
     get_frigate_person_files,
     get_frigate_version,
+    is_same_person,
     recognize_face,
 )
 from .frigate_api import (
     person_files as listed_person_files,
 )
-from .http import RunCancelled, check_stop, request_same_origin
+from .http import RunCancelled, check_stop, request_same_origin, wait_or_stop
 from .identity import instance_key
 from .image_processing import process_face_mode
 from .immich_api import PREVIEW_PATH, fetch_full_image
@@ -44,7 +47,7 @@ from .outcomes import (
 )
 from .quality import blur_score_from_image
 from .reconcile import enrich_asset_with_face_data, reconcile_frigate_mappings
-from .selection_errors import TargetEnrichmentError
+from .selection_errors import TargetEnrichmentError, target_failure_status
 from .upload_tracker import (
     REJECT_TRACKER_FILE,
     UPLOAD_TRACKER_FILE,
@@ -276,13 +279,14 @@ def _execute_jobs(jobs: list[dict], outcome: RunOutcome) -> None:
                             continue
                         # Enrich the asset with face bounding box data from the Immich
                         # faces API (not included in search/metadata results).
-                        # A target failure is a visible, retryable asset failure:
+                        # A target failure is a visible skip or retryable failure:
                         # never a permanent rejection or a run abort.
                         try:
                             asset = enrich_asset_with_face_data(asset, person)
                         except TargetEnrichmentError as target_error:
                             outcome.record(
-                                person_id, asset.get("id"), RETRYABLE_FAILURE, target_error.reason, name=name,
+                                person_id, asset.get("id"), target_failure_status(target_error.reason),
+                                target_error.reason, name=name,
                             )
                             progress.console.print(
                                 f"[yellow]Skipped {display_id(asset.get('id'))}"
@@ -412,6 +416,36 @@ def _execute_jobs(jobs: list[dict], outcome: RunOutcome) -> None:
                 progress.remove_task(job_task)
 
 
+# Frigate rebuilds its face model in the background after each change.
+_MODEL_POLL_DELAYS = (1, 2, 4, 8, 15)
+
+
+def _score_crops(crops: dict[str, str]) -> dict[str, tuple[str | None, float]]:
+    """Recognize every crop before any upload, since each upload discards Frigate's model.
+
+    Waits once, for a bounded time, if the model is still being rebuilt. If it
+    never becomes ready the remaining crops stay unscored.
+    """
+    scores = {}
+    delays = iter(_MODEL_POLL_DELAYS)
+    for fname, path in crops.items():
+        while True:
+            check_stop()
+            try:
+                result = recognize_face(path, filename=fname)
+            except FrigateModelNotReady:
+                delay = next(delays, None)
+                if delay is None:
+                    logger.warning("Frigate's face model did not become ready; continuing without its scores")
+                    return scores
+                wait_or_stop(delay)
+                continue
+            if result is not None:
+                scores[fname] = result
+            break
+    return scores
+
+
 def upload_to_frigate(jobs: list[dict]) -> RunOutcome:
     """Upload processed face crops to Frigate via API with detailed logging.
 
@@ -493,6 +527,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
 
     uploaded, failed = 0, 0
     max_retries = 2
+    recognition_threshold = get_face_settings()[1]
 
     # Fetch all Frigate training files once — avoids one GET /api/faces per person.
     # Falls back to per-person calls inside the loop if this fetch fails.
@@ -633,24 +668,46 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                 continue
             try:
                 crop_handles = staging.enter_context(ExitStack())
+                # Hold every crop open so scoring, upload and retries read the same
+                # inode, never a replaced staging file. /proc exposes the held inode
+                # to recognize_face, which takes a path; fail closed without it.
+                crops: dict[str, str] = {}
                 for fname in person_files:
-                    check_stop()  # inside the batch: the finally below still flushes
-                    try:
-                        crop_handles.close()
-                    except Exception:
-                        outcome.person_error(person_id, "cleanup_failed", name=name)
                     try:
                         crop_fd = _open_crop(person_fd, fname)
                         crop_handles.callback(os.close, crop_fd)
-                        # Existing recognize_face accepts a filename. /proc exposes the
-                        # held inode, so neither recognition nor retries reopen a mutable
-                        # staging leaf. Fail closed on platforms without this interface.
                         fpath = f"/proc/self/fd/{crop_fd}"
                         if not os.path.isfile(fpath):
                             raise OSError("Descriptor-backed crop paths unavailable")
+                        crops[fname] = fpath
                     except (ValueError, OSError) as e:
                         logger.error("Unsafe staged crop %s for %s: %s", fname, name, e)
                         outcome.record(person_id, asset_map.get(fname), FAILURE, "staging_failed", name=name)
+                        progress.advance(upload_task)
+
+                recognized: dict[str, tuple[str | None, float]] = {}
+                if (
+                    Config.ENABLE_FRIGATE_SCORES and has_frigate_model
+                    and (effective_count < Config.MAX_AUTO_IMAGES or person_has_fscores)
+                ):
+                    recognized = _score_crops(crops)
+
+                for fname, fpath in crops.items():
+                    check_stop()  # inside the batch: the finally below still flushes
+                    # A confident match to someone else means the photo or its Immich
+                    # tag is probably wrong. Not a rejection: a later run may accept it.
+                    match_name, match_score = recognized.get(fname, (None, 0.0))
+                    same_person = is_same_person(match_name, name)
+                    if (
+                        match_name and not same_person and match_name != "unknown"
+                        and match_score >= recognition_threshold
+                    ):
+                        progress.console.print(
+                            f"    [yellow]⏭  {fname}: Frigate recognizes {escape(match_name)}"
+                            f" ({match_score:.2f}), not uploading as {escape(name)}"
+                            f" — check asset {display_id(asset_map.get(fname))}[/yellow]"
+                        )
+                        outcome.record(person_id, asset_map.get(fname), SKIPPED, "matches_other_person")
                         progress.advance(upload_task)
                         continue
 
@@ -670,30 +727,10 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
 
                     at_cap = effective_count >= Config.MAX_AUTO_IMAGES
 
-                    # Pre-upload Frigate score — clean measurement (image not yet in training set).
-                    # Called for all below-cap uploads (seeds frigate_scores for future at-cap
-                    # replacement) and for at-cap uploads when scores already exist.
-                    # Skipped when has_frigate_model is False (effective_count was 0 before the loop).
-                    # recognize_face returns (face_name, score); we only use the score when the
-                    # best match is for the correct person. Mismatches (or "unknown") are treated
-                    # as None so a wrong-person score never drives a ceiling skip or replacement.
-                    # Frigate rebuilds its model asynchronously after any delete (clear + background
-                    # thread), so the first recognize call after a deletion returns None — our code
-                    # handles this conservatively by skipping that candidate until the next run.
-                    # LIMITATION — async rebuild during multi-replacement runs: each deletion in a
-                    # single run triggers a background model rebuild in Frigate. Subsequent recognize
-                    # calls in the same run may get None (rebuild in progress), causing later
-                    # candidates to fall back to blur-score replacement or be skipped entirely.
-                    # The more replacements that happen in one run, the worse the scoring gets.
-                    # TODO(frigate-api): if Frigate exposes a model generation counter or a
-                    # rebuild-complete signal, poll it between recognize calls during replacement
-                    # sequences rather than accepting stale/None scores.
-                    pre_fscore: float | None = None
-                    if Config.ENABLE_FRIGATE_SCORES and has_frigate_model:
-                        if not at_cap or person_has_fscores:
-                            _result = recognize_face(fpath, filename=fname)
-                            if _result is not None and (_result[0] or "").casefold() == name.casefold():
-                                pre_fscore = _result[1]
+                    # Measured before this batch, so it does not reflect crops added
+                    # since; the diversity selection already spreads those. A match to
+                    # anyone else (or "unknown") never drives a skip or replacement.
+                    pre_fscore = match_score if same_person else None
 
                     # Below-cap novelty gate: skip candidates already covered by the Frigate model,
                     # including conditions learned from manually-added images winnow can't track.

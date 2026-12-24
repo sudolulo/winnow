@@ -52,6 +52,7 @@ Immich library
    • Farthest Point Sampling → fill remaining slots with maximally spread picks
    • Hard example weighting — low-confidence detections get a distance boost
      so unusual angles and harder looks are preferred over easy frontals
+     (inactive on Immich versions that return no face confidence, such as v4.0.1)
    • Adaptive mode: stops when the next candidate is too similar to those already
      selected (distance threshold = 20 % of median pairwise distance)
       │
@@ -63,6 +64,9 @@ Immich library
       │
       ▼
 9. Deliver — upload crops to Frigate's face registration API
+   ↳ if winnow already has images of this person in Frigate, every crop is
+     scored by Frigate before the first upload; a crop Frigate confidently
+     recognizes as someone else is skipped and reported
    ↳ below MAX_AUTO_IMAGES — upload, unless the novelty gate
      (FRIGATE_SCORE_CEILING) determines the candidate is already
      covered by the current training set
@@ -247,7 +251,7 @@ These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on
 | `MAX_MEDIA_BYTES` | `67108864` | Positive per-response streamed byte limit (64 MiB); oversized originals may use one bounded preview fallback |
 | `MAX_IMAGE_PIXELS` | `40000000` | Positive image pixel limit checked before pixel decoding |
 | `MAX_IMAGE_DIMENSION` | `16384` | Positive maximum image width or height checked before pixel decoding |
-| `MIN_CONFIDENCE` | `0.7` | Minimum Immich face detection confidence |
+| `MIN_CONFIDENCE` | `0.7` | Minimum Immich face detection confidence. No effect on Immich v3.4.2 to v4.0.1, which do not return a face confidence |
 | `BLUR_THRESHOLD` | `120.0` | Laplacian variance threshold — lower accepts more blur |
 
 ### GPU & Models
@@ -316,7 +320,9 @@ People must be named in Immich. If Immich has no named people but winnow has han
 
 ### Photo selection
 
-- Only the named person's own face box is used. If it is missing or ambiguous, the photo is skipped, reported and retried on the next run.
+- Only the named person's own face box is used. If it is missing, the photo is reported as a failure and retried on the next run. If Immich assigns several faces in one photo to the same person, the photo is skipped (`target_ambiguous`) without failing the run; correct the faces in Immich to use it.
+- A crop that Frigate matches to a different person at or above its `recognition_threshold` is skipped (`matches_other_person`) and not rejected, so a later run can accept it. This needs `ENABLE_FRIGATE_SCORES` and at least one winnow image of that person already in Frigate.
+- If face recognition is turned off in Frigate, the run fails before reading Immich (`frigate_face_recognition_off`).
 - Videos and multi-frame images are skipped.
 - If an original is too large or cannot be decoded, winnow uses the rendition Immich generated.
 - `MIN_FACE_COUNT` counts tagged photos before the date filter.

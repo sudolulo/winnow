@@ -227,11 +227,28 @@ def test_final_consumer_failure_for_every_asset_exits_1(work_cli, capsys):
 
 
 def test_selection_and_final_consumer_same_failure_reported_once(work_cli, capsys):
-    work_cli.jobs = [_job([_diag("bad", reason="target_ambiguous")])]
-    work_cli.execute = _run([("p1", "bad", "retryable_failure", "target_ambiguous"), _STAGED_A])
+    work_cli.jobs = [_job([_diag("bad", reason="target_malformed")])]
+    work_cli.execute = _run([("p1", "bad", "retryable_failure", "target_malformed"), _STAGED_A])
     work_cli.upload = _run([_UPLOADED_A])
     assert cli.main() == 2
-    assert capsys.readouterr().out.count("target_ambiguous") == 1
+    assert capsys.readouterr().out.count("target_malformed") == 1
+
+
+def test_person_tagged_on_several_faces_is_a_skip_not_a_failure(work_cli, capsys):
+    work_cli.jobs = [_job([_diag("bad", reason="target_ambiguous")])]
+    work_cli.execute = _run([_STAGED_A])
+    work_cli.upload = _run([_UPLOADED_A])
+    assert cli.main() == 0
+    assert "target_ambiguous x1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("enabled, code", [(False, 1), (None, 0), (True, 0)])
+def test_run_stops_early_only_when_frigate_face_recognition_is_off(work_cli, monkeypatch, enabled, code):
+    work_cli.jobs = []
+    monkeypatch.setattr(cli, "get_face_settings", lambda: (enabled, 0.9))
+    if enabled is False:
+        monkeypatch.setattr(cli, "get_people", lambda: pytest.fail("Immich read after an unusable Frigate"))
+    assert cli.main() == code
 
 
 def test_aggregate_selection_failure_reports_and_exits_1(work_cli, monkeypatch, capsys):

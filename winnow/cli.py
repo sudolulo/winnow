@@ -12,13 +12,13 @@ from rich.prompt import Confirm
 from . import __version__
 from .config import Config, _getenv_bool, load_environment
 from .executor import execute_jobs, upload_to_frigate
-from .frigate_api import _get_frigate_url
+from .frigate_api import _get_frigate_url, get_face_settings
 from .http import RunCancelled, check_stop, stop_scope
 from .immich_api import ApiReadError, fetch_person_asset_count, get_immich_version, get_people, merge_people
 from .jobs import _show_preview, auto_configure, interactive_configure
 from .log_config import console, setup_logging
-from .outcomes import RETRYABLE_FAILURE, SKIPPED, STAGED, UPLOADED, RunOutcome, display_id
-from .selection_errors import SelectionReadError
+from .outcomes import SKIPPED, STAGED, UPLOADED, RunOutcome, display_id
+from .selection_errors import SelectionReadError, target_failure_status
 from .upload_tracker import find_by_crop_dimension, get_person_summary, reset_all_people, reset_person
 
 logger = logging.getLogger(__name__)
@@ -217,9 +217,11 @@ def _handle_duplicate_people(
 
 
 def _record_selection_diagnostics(outcome: RunOutcome, diagnostics, names: dict) -> None:
-    """Selection-phase target failures are retryable asset failures, never rejections."""
+    """Selection-phase target failures are skips or retryable failures, never rejections."""
     for d in diagnostics:
-        outcome.record(d.person_id, d.asset_id, RETRYABLE_FAILURE, d.reason, name=names.get(d.person_id, ""))
+        outcome.record(
+            d.person_id, d.asset_id, target_failure_status(d.reason), d.reason, name=names.get(d.person_id, ""),
+        )
 
 
 def _report_outcome(outcome: RunOutcome) -> None:
@@ -346,6 +348,12 @@ def _run(outcome: RunOutcome) -> None:
             " or uploads. Selection previews still read Immich and may download bounded"
             " preview images (and compute embeddings only with an already-loaded model).[/bold yellow]"
         )
+
+    if get_face_settings()[0] is False:
+        rprint("[bold red]Face recognition is turned off in Frigate, so it cannot accept faces.[/bold red]")
+        if not dry_run:
+            outcome.run_error("frigate_face_recognition_off")
+            return
 
     if not dry_run:
         _run_validated(outcome, auto_mode=auto_mode, dry_run=False)

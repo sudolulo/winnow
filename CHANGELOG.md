@@ -19,8 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tracker marks are scoped per service pair and Immich person ID**: existing tracker files are read as before, but older versions ignore the new scoped sections. Back up `DATA_DIR` before upgrading, and do not run old and new versions against the same `DATA_DIR` (see the README downgrade warning).
 - **Target-face failures are retryable, not rejections**: a failed target-face lookup is reported and retried on a later run instead of permanently rejecting the asset.
 
+### Added
+
+- **Wrong-person check**: a crop that Frigate confidently recognizes as someone else is skipped and reported instead of uploaded.
+- **Early stop when Frigate cannot accept faces**: the run fails before reading Immich if face recognition is turned off in Frigate.
+
 ### Changed
 
+- **Frigate scores no longer go missing mid-run**: Frigate discards its face model after every upload or deletion, so later crops lost their score. All of a person's crops are now scored before the first upload, and winnow waits up to 30 seconds per person if Frigate is still rebuilding.
+- **Several faces assigned to one person is a skip, not a failure**: such photos are still reported as `target_ambiguous` but no longer make the run exit nonzero.
 - **Leaner test suite**: removed tests that pinned workflow and Dockerfile text, tested the workflow checker against its own mutations, or repeated the same contract over many inputs (925 to 692 tests). The real wheel build and smoke stay in the quality gate, which no longer re-checks them through pytest skips. `scripts/benchmark.py` usage now runs it from a checkout (it is not in the image).
 - **Release and image publishing run only from protected refs**: `release.yml` now triggers on pushed protected `v*` tags and builds the release images itself, replacing the reusable `workflow_call` entry into `docker-publish.yml`, which now runs only on the protected `dev` branch. The manual `workflow_dispatch` release route is removed; create releases by pushing a protected `v*` tag. The release ordering is retained: every release image job needs the `release` job (which itself needs the quality gate below), and the manifest merge needs both `release` and the amd64 build, so no `:latest` or versioned image is pushed unless the GitHub Release step succeeds. The duplicated image jobs are kept identical apart from `needs:`, checked by `tests/test_workflows.py`.
 - **Release tags are validated and step outputs no longer reach shell source**: the release job rejects any tag that is not `vMAJOR.MINOR.PATCH[-PRERELEASE]`; tag, version, digest and image-tag values now pass through `env:` and are expanded as quoted shell words or array arguments instead of being substituted into `run:` scripts, and the changelog lookup matches the version literally rather than as a regex.
@@ -45,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Lost Immich names are reported**: if Immich has no named people but winnow has tracked some before (for example after Immich rebuilt its face data), the run now fails with an explanation instead of finishing as a clean run.
 - **Names that Frigate cleans now work**: Frigate drops trailing spaces and reserved characters from folder names, so uploads for a person like `"Ann "` or `A/B` were never mapped and deletions were reported as done when nothing was removed.
 - **CI and test isolation**: the GitHub test job installs system libraries with `sudo` when it is not root, and tests ignore the developer's shell variables and `.env`.
+- **Faces assigned in Frigate during a run are not claimed**: they no longer block winnow from mapping its own uploads.
 - **HEIC and RAW photos keep full resolution**: when the original cannot be decoded, winnow tries Immich's converted full-size image before the preview.
 
 - **Face embeddings failed on pre-Turing NVIDIA GPUs**: cuDNN 9.11 dropped Maxwell, Pascal and Volta, so with the locked cuDNN 9.23 the model loaded but every convolution failed with `CUDNN_BACKEND_API_FAILED` and selection fell back to time spread. The gpu extra now requires `nvidia-cudnn-cu12` 9.10.x (the version the CUDA 12.9 base image ships, supporting Maxwell through Blackwell), and Dependabot ignores cuDNN 9.11 and later.
