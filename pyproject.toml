@@ -38,7 +38,7 @@ gpu   = [
 ]
 rocm  = ["onnxruntime-rocm>=1.16.0; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 intel = ["onnxruntime-openvino>=1.20.0; sys_platform == 'linux' and platform_machine == 'x86_64'"]
-cpu   = ["onnxruntime>=1.27.0"]
+cpu   = ["onnxruntime>=1.32.0"]
 
 [project.scripts]
 winnow = "winnow.cli:main"
