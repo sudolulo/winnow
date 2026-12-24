@@ -566,7 +566,7 @@ def test_ordinary_run_keeps_legacy_reset(monkeypatch, offline_cli, value, expect
     monkeypatch.delenv("DRY_RUN", raising=False)
     monkeypatch.setenv("RESET_PERSON", value)
     calls = []
-    monkeypatch.setattr(cli, "get_person_summary", lambda: {"Alice": {"uploaded": 1, "rejected": 0}})
+    monkeypatch.setattr(cli, "get_person_summary", lambda: {} if calls else {"Alice": {"uploaded": 1, "rejected": 0}})
     monkeypatch.setattr(cli, "reset_all_people", lambda: calls.append(("all",)))
     monkeypatch.setattr(cli, "reset_person", lambda name: calls.append(("one", name)))
     monkeypatch.setattr(cli, "get_people", lambda: [])
@@ -706,3 +706,13 @@ def test_dry_run_with_selection_failure_exits_1_without_mutation(dry_run_env, mo
     assert cli.main() == 1
     assert dry_run_env.mutations == []
     assert _tree(dry_run_env.root) == before
+
+
+@pytest.mark.parametrize("people", [[], [{"id": "p1", "name": ""}]])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_losing_every_known_name_is_an_error_not_a_clean_run(monkeypatch, offline_cli, people, tracked):
+    summary = {"Alice": {"uploaded": 1, "rejected": 0, "frigate_count": 1}} if tracked else {}
+    monkeypatch.setattr(cli, "get_person_summary", lambda: summary)
+    monkeypatch.setattr(cli, "get_people", lambda: people)
+    monkeypatch.setattr(cli, "auto_configure", lambda *a, **k: [])
+    assert cli.run_once().errors == (["no_named_people"] if tracked else [])

@@ -406,6 +406,14 @@ def _run_validated(outcome: RunOutcome, *, auto_mode: bool, dry_run: bool) -> No
         )
 
     people = get_people()
+    if summary and not any((p.get("name") or "").strip() for p in people):
+        # Immich drops names when its face data is rebuilt; that must not look like a clean run.
+        rprint(
+            "[bold red]Immich has no named people, but winnow has handled named people before. "
+            "Its face data may have been reset; name the people again in Immich.[/bold red]"
+        )
+        outcome.run_error("no_named_people")
+        return
     if not people:
         rprint("[dim]No people returned by Immich.[/dim]")
         return
