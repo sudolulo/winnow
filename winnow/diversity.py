@@ -22,7 +22,7 @@ from .embeddings import get_embedding, is_embedding_available
 from .http import check_stop
 from .immich_api import PREVIEW_PATH
 from .media import MediaError, download_image
-from .quality import assess_quality
+from .quality import QualityResult, assess_quality
 from .selection_errors import SelectionReadError, TargetEnrichmentError
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,8 @@ def select_diverse_assets(
     """
     Select diverse assets using cluster-aware FPS or time spread.
 
-    Every branch (under-limit, time spread, unavailable model, smart) first
+    Every branch and fallback drops photos that fail the quality checks. Every
+    branch (under-limit, time spread, unavailable model, smart) first
     enriches a deterministic, time-sorted candidate pool (capped at
     ``_POOL_CAP``) with the exact target person's face data. Candidates whose
     target data is missing/malformed/ambiguous, or whose target crop is
@@ -115,14 +116,13 @@ def select_diverse_assets(
             raise SelectionReadError(list(failures))
         return []
 
-    # Fast path: fewer survivors than limit (already time-sorted).
-    if limit != "auto" and len(survivors) <= limit:
-        return survivors
-
-    if selection_mode != "smart" or not is_embedding_available():
-        if selection_mode == "smart":
+    # Few enough survivors to take them all, or no embeddings to choose by.
+    under_limit = limit != "auto" and len(survivors) <= limit
+    if under_limit or selection_mode != "smart" or not is_embedding_available():
+        if not under_limit and selection_mode == "smart":
             logger.warning("InsightFace unavailable. Falling back to time spread.")
-        return _select_time_spread(survivors, limit)
+        good = _drop_low_quality(survivors, person_id, fetch_fn, progress_callback)
+        return _select_time_spread(good, limit)
 
     crop_failures: list[TargetEnrichmentError] = []
     try:
@@ -150,7 +150,7 @@ def select_diverse_assets(
         remaining = [asset for asset in survivors if asset["id"] not in failed_ids]
         if not remaining:
             raise SelectionReadError(list(failures)) from None
-        return _select_time_spread(remaining, limit)
+        return _select_time_spread(_drop_low_quality(remaining, person_id, fetch_fn), limit)
 
     for error in crop_failures:
         record(error)
@@ -179,6 +179,74 @@ def _fetch_thumbnail(asset_id: str, timeout: int = 10) -> Image.Image | None:
         return download_image(url, origin=Config.IMMICH_URL, headers=get_headers(), timeout=timeout)
     except MediaError:
         return None
+
+
+def _assess_candidate(img: Image.Image, asset: dict, person_id: str | None) -> QualityResult:
+    """Run the configured quality checks on a candidate's preview."""
+    face_bbox = _get_face_bbox(asset, person_id=person_id)
+    # The bbox is only used for the size check, which judges the original (the
+    # crop's source), else the preview.
+    size_bbox = (
+        _scale_bbox_to_original(face_bbox, asset, person_id)
+        or _scale_bbox_to_thumbnail(face_bbox, img, asset, person_id)
+        if face_bbox is not None else None
+    )
+    return assess_quality(
+        img,
+        face_bbox=size_bbox,
+        confidence=_get_face_confidence(asset, person_id=person_id),
+        blur_threshold=Config.BLUR_THRESHOLD,
+        min_face_px=Config.MIN_FACE_WIDTH,
+        min_confidence=Config.MIN_CONFIDENCE,
+    )
+
+
+def _drop_low_quality(assets: list, person_id: str | None, fetch_fn=None, progress_callback=None) -> list:
+    """Drop assets whose preview fails the quality checks, for branches without embeddings.
+
+    A preview that cannot be fetched is kept, as in the smart fallback: it was
+    never judged, and staging downloads the photo again.
+    """
+    fetch = fetch_fn or _fetch_thumbnail
+
+    def passes(asset: dict) -> bool:
+        try:
+            img = _checked_fetch(fetch, asset["id"])
+        except Exception as e:
+            # Exception text may contain request URLs or credentials.
+            logger.debug("Failed to fetch thumbnail for %s (%s)", asset["id"], type(e).__name__)
+            return True
+        if img is None:
+            return True
+        try:
+            quality = _assess_candidate(img, asset, person_id)
+        except Exception as e:
+            logger.warning("Quality check failed for %s (%s), skipping it", asset["id"], type(e).__name__)
+            return False
+        finally:
+            img.close()
+        if not quality.passed:
+            logger.debug("Quality filtered %s: %s", asset["id"], quality.reason)
+        return quality.passed
+
+    kept = []
+    processed = 0
+    for start in range(0, len(assets), _EMBEDDING_BATCH_SIZE):
+        batch = assets[start : start + _EMBEDDING_BATCH_SIZE]
+        check_stop()
+        with ThreadPoolExecutor(max_workers=min(2, len(batch))) as pool:
+            # As in smart selection, each worker needs its own copy of the stop token.
+            futures = [pool.submit(contextvars.copy_context().run, passes, asset) for asset in batch]
+        for asset, future in zip(batch, futures, strict=True):
+            processed += 1
+            if progress_callback:
+                progress_callback(processed, len(assets))
+            if future.result():
+                kept.append(asset)
+
+    if len(kept) < len(assets):
+        logger.info("Quality filtering removed %s images.", len(assets) - len(kept))
+    return kept
 
 
 def _get_face_bbox(asset: dict, person_id: str | None = None) -> tuple[float, float, float, float] | None:
@@ -270,6 +338,22 @@ def _crop_face_from_thumbnail(
         return None
 
     return crop
+
+
+def _target_box_in_crop(
+    img: Image.Image,
+    asset: dict,
+    margin: float = 0.25,
+    person_id: str | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Locate the target's bbox inside the crop ``_crop_face_from_thumbnail`` makes."""
+    bbox = _get_face_bbox(asset, person_id=person_id)
+    if bbox is None:
+        return None
+    x1, y1, x2, y2 = _scale_bbox_to_thumbnail(bbox, img, asset, person_id)
+    left = max(0, x1 - (x2 - x1) * margin)
+    top = max(0, y1 - (y2 - y1) * margin)
+    return (x1 - left, y1 - top, x2 - left, y2 - top)
 
 
 def _scale_bbox_to_thumbnail(
@@ -428,22 +512,7 @@ def _select_by_embedding(
                     if asset["id"] in seen_ids:
                         continue
                     confidence = _get_face_confidence(asset, person_id=person_id)
-                    face_bbox = _get_face_bbox(asset, person_id=person_id)
-                    # The bbox is only used for the size check, which judges the
-                    # original (the crop's source), else the preview.
-                    size_bbox = (
-                        _scale_bbox_to_original(face_bbox, asset, person_id)
-                        or _scale_bbox_to_thumbnail(face_bbox, img, asset, person_id)
-                        if face_bbox is not None else None
-                    )
-                    quality = assess_quality(
-                        img,
-                        face_bbox=size_bbox,
-                        confidence=confidence,
-                        blur_threshold=Config.BLUR_THRESHOLD,
-                        min_face_px=Config.MIN_FACE_WIDTH,
-                        min_confidence=Config.MIN_CONFIDENCE,
-                    )
+                    quality = _assess_candidate(img, asset, person_id)
                     if not quality.passed:
                         quality_filtered += 1
                         rejected_ids.add(asset["id"])
@@ -461,7 +530,10 @@ def _select_by_embedding(
                     check_stop()  # no model work after a stop
                     # No source-backed revision contract exists for runtime
                     # media, so the disk cache is bypassed (computed uncached).
-                    emb = get_embedding(embed_img, asset_id=asset["id"], cache_identity=None)
+                    emb = get_embedding(
+                        embed_img, asset_id=asset["id"], cache_identity=None,
+                        target_box=_target_box_in_crop(img, asset, person_id=person_id),
+                    )
                     if emb is not None:
                         if np.linalg.norm(emb) < 1e-6:
                             logger.debug("Zero-norm embedding for asset %s, skipping", asset["id"])

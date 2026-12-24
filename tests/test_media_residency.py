@@ -89,7 +89,7 @@ def install_processing(
 
     monkeypatch.setattr(diversity, "_crop_face_from_thumbnail", crop)
 
-    def embedding(image, asset_id, *, cache_identity=None):
+    def embedding(image, asset_id, *, cache_identity=None, target_box=None):
         if fail_embedding:
             if not retain_embedding_argument:
                 del image

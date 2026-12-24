@@ -79,7 +79,7 @@ class Harness:
             return self.thumbnail.copy()
         return Image.new("RGB", THUMB_SIZE, (128, 128, 128))
 
-    def get_embedding(self, img_pil, asset_id=None, *, cache_identity=None):
+    def get_embedding(self, img_pil, asset_id=None, *, cache_identity=None, target_box=None):
         w, h = img_pil.size
         self.events.append((
             "embed", asset_id, img_pil.size, cache_identity,
@@ -238,6 +238,53 @@ def test_no_embedding_fallback_excludes_target_failures(monkeypatch):
     assert sorted((d.asset_id, d.reason) for d in diagnostics) == [
         (ids[0], "target_unavailable"), (ids[4], "target_crop_unavailable"),
     ]
+
+
+@pytest.mark.parametrize("branch", [*BRANCHES, "smart_failure"])
+def test_every_branch_applies_the_quality_checks(monkeypatch, branch):
+    mode, limit, model, count = BRANCHES.get(branch, BRANCHES["smart"])
+    assets = make_assets(count)
+    ids = [a["id"] for a in assets]
+    # Only an unscaled 80px box passes here; the rejected photos have a 10px one.
+    small = FaceData((40, 40, 50, 50), None, 200, 200, face_id="face-small")
+    harness = Harness(faces={(ids[i], TARGET): small for i in (0, 2, 4)})
+    install(monkeypatch, harness, model=model)
+    monkeypatch.setattr(diversity, "assess_quality", lambda _img, *, face_bbox, **k: SimpleNamespace(
+        passed=face_bbox[2] - face_bbox[0] > 50, blur_score=1.0, reason="small",
+    ))
+    if branch == "smart_failure":
+        def fail(*args, **kwargs):
+            raise ValueError("selection bug")
+
+        monkeypatch.setattr(diversity, "_dedup_embeddings", fail)
+
+    result = select(assets, mode, limit, harness)
+
+    assert sorted(a["id"] for a in result) == [ids[1], ids[3]]
+
+
+def test_unfetchable_preview_stays_eligible_without_embeddings(monkeypatch):
+    """As in the smart fallback, only a failed check excludes a photo, not a failed download."""
+    assets = make_assets(2)
+    harness = Harness()
+    install(monkeypatch, harness)
+    monkeypatch.setattr(harness, "fetch_thumbnail", lambda _asset_id: None)
+    assert select(assets, "time", 5, harness) == assets
+
+
+def test_embedding_is_told_where_the_target_is_in_the_crop(monkeypatch):
+    # An 80px box at (10, 40): the 20px margin is cut off at the photo's left edge.
+    edge = FaceData((10, 40, 90, 120), None, 200, 200, face_id="face-edge")
+    harness = Harness(faces={("a00000", TARGET): edge})
+    install(monkeypatch, harness)
+    boxes = {}
+
+    def embed(_img, asset_id, *, target_box, **kwargs):
+        boxes[asset_id] = target_box
+
+    monkeypatch.setattr(diversity, "get_embedding", embed)
+    select(make_assets(2), "smart", 1, harness)
+    assert boxes == {"a00000": (10, 20, 90, 100), "a00001": (20, 20, 100, 100)}
 
 
 def test_pool_cap_bounds_target_fetches_deterministically(monkeypatch):

@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from .config import Config
+from .embeddings import find_target_face
 
 logger = logging.getLogger(__name__)
 
@@ -76,8 +77,9 @@ def process_face_mode(
     face was filtered out.
     When insightface_app is provided and ENABLE_FACE_ALIGNMENT is True,
     re-detects the face in the Immich bbox region using InsightFace to get
-    precise landmarks for a proper 112x112 aligned crop. Falls back to
-    bounding box crop with configurable margin if alignment is unavailable.
+    precise landmarks for a proper 112x112 aligned crop, and skips the photo
+    if no detected face overlaps that bbox. Falls back to a bounding box crop
+    with configurable margin if detection or alignment is unavailable.
     """
     min_width = min_width or Config.MIN_FACE_WIDTH
 
@@ -120,8 +122,8 @@ def process_face_mode(
     if insightface_app is not None and Config.ENABLE_FACE_ALIGNMENT:
         try:
             # Expand the Immich bbox by 50% to give InsightFace enough context
-            # for detection and alignment, then search for the face nearest the
-            # centre of that region (handles group photos at the boundary).
+            # for detection and alignment. That region can include neighbours, so
+            # only a face overlapping the bbox itself is accepted.
             pad_x, pad_y = face_w * 0.5, face_h * 0.5
             search_box = (
                 max(0, x1 - pad_x),
@@ -133,19 +135,17 @@ def process_face_mode(
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message=".*estimate.*is deprecated", category=FutureWarning)
                 detected = insightface_app.get(cv2.cvtColor(np.asarray(search_crop.convert("RGB")), cv2.COLOR_RGB2BGR))
-            if detected:
-                cx, cy = search_crop.width / 2, search_crop.height / 2
-                best = min(
-                    detected,
-                    key=lambda f: abs((f.bbox[0] + f.bbox[2]) / 2 - cx)
-                    + abs((f.bbox[1] + f.bbox[3]) / 2 - cy),
-                )
-                kps = getattr(best, "kps", None)
-                if kps is not None and np.asarray(kps).shape == (5, 2):
-                    aligned = align_face(search_crop, kps)
-                    if aligned is not None:
-                        _save_jpeg(aligned, os.path.join(output_dir, f"{count}.jpg"))
-                        return aligned.size
+            left, top = search_box[:2]
+            best = find_target_face(detected, (x1 - left, y1 - top, x2 - left, y2 - top))
+            if best is None:
+                logger.debug("No detected face overlaps the target in asset %s", asset.get("id"))
+                return "no target face"
+            kps = getattr(best, "kps", None)
+            if kps is not None and np.asarray(kps).shape == (5, 2):
+                aligned = align_face(search_crop, kps)
+                if aligned is not None:
+                    _save_jpeg(aligned, os.path.join(output_dir, f"{count}.jpg"))
+                    return aligned.size
         except Exception as e:
             logger.debug("InsightFace re-detection failed for %s: %s", asset.get("id"), e)
 
