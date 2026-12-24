@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   lint:
+    if: github.server_url != 'https://github.com' # GitHub is only a mirror
     runs-on: ubuntu-latest
     permissions:
       contents: read
