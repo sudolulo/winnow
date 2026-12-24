@@ -8,6 +8,7 @@ quality workflow's job. Nothing here contacts a network or constructs a model.
 
 import os
 import re
+import struct
 import subprocess
 import sys
 import tomllib
@@ -295,3 +296,24 @@ def test_smoke_guard_blocks_facenalysis_construction(tmp_path):
     )
     assert result.returncode != 0
     assert "FaceAnalysis constructed" in result.stderr
+
+
+def test_rocm_fix_removes_the_cpu_module_and_clears_the_executable_stack(tmp_path):
+    header = bytearray(64)
+    header[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<Q", header, 32, 64)
+    struct.pack_into("<HH", header, 54, 56, 2)
+    load = struct.pack("<II", 1, 5).ljust(56, b"\0")
+    stack = struct.pack("<II", 0x6474E551, 7).ljust(56, b"\0")
+    rocm = tmp_path / "onnxruntime_pybind11_state.so"
+    rocm.write_bytes(bytes(header) + load + stack)
+    cpu = tmp_path / "onnxruntime_pybind11_state.cpython-313-x86_64-linux-gnu.so"
+    cpu.touch()
+
+    script = ROOT / "scripts" / "docker" / "fix-rocm-onnxruntime.py"
+    subprocess.run([sys.executable, str(script), str(tmp_path)], check=True, timeout=30)
+
+    assert not cpu.exists()
+    fixed = rocm.read_bytes()
+    assert struct.unpack_from("<II", fixed, 64) == (1, 5)
+    assert struct.unpack_from("<II", fixed, 120) == (0x6474E551, 6)

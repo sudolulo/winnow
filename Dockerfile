@@ -63,16 +63,22 @@ WORKDIR /app
 
 # Locked third-party dependencies only (--no-install-project): winnow itself is
 # installed below from its built wheel, never editable from source.
-# gpu: insightface also pulls in the CPU onnxruntime, which shares files with
-# onnxruntime-gpu, so the locked, hash-checked GPU build is reinstalled last
-# (same lock, no new resolution) to make its files win.
+# gpu, rocm, intel: insightface also pulls in the CPU onnxruntime, which shares
+# files with the accelerated builds, so the locked, hash-checked accelerated build
+# is reinstalled last (same lock, no new resolution) to make its files win. rocm
+# also needs the CPU module removed; see fix-rocm-onnxruntime.py.
+COPY scripts/docker/fix-rocm-onnxruntime.py /usr/local/lib/winnow/fix-rocm-onnxruntime.py
 COPY pyproject.toml uv.lock ./
 RUN if [ "$VARIANT" = "cpu" ]; then \
         uv sync --frozen --no-dev --no-install-project --extra cpu; \
     elif [ "$VARIANT" = "rocm" ]; then \
-        uv sync --frozen --no-dev --no-install-project --extra rocm; \
+        uv sync --frozen --no-dev --no-install-project --extra rocm && \
+        uv sync --frozen --no-dev --no-install-project --extra rocm --reinstall-package onnxruntime-rocm && \
+        python3 /usr/local/lib/winnow/fix-rocm-onnxruntime.py \
+            /app/.venv/lib/python3.13/site-packages/onnxruntime/capi; \
     elif [ "$VARIANT" = "intel" ]; then \
-        uv sync --frozen --no-dev --no-install-project --extra intel; \
+        uv sync --frozen --no-dev --no-install-project --extra intel && \
+        uv sync --frozen --no-dev --no-install-project --extra intel --reinstall-package onnxruntime-openvino; \
     elif [ "$VARIANT" = "gpu" ]; then \
         uv sync --frozen --no-dev --no-install-project --extra gpu && \
         uv sync --frozen --no-dev --no-install-project --extra gpu --reinstall-package onnxruntime-gpu; \
