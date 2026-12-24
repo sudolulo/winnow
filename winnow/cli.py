@@ -14,7 +14,7 @@ from .config import Config, _getenv_bool, load_environment
 from .executor import execute_jobs, upload_to_frigate
 from .frigate_api import _get_frigate_url
 from .http import RunCancelled, check_stop, stop_scope
-from .immich_api import ApiReadError, get_immich_version, get_people, merge_people
+from .immich_api import ApiReadError, fetch_person_asset_count, get_immich_version, get_people, merge_people
 from .jobs import _show_preview, auto_configure, interactive_configure
 from .log_config import console, setup_logging
 from .outcomes import RETRYABLE_FAILURE, SKIPPED, STAGED, UPLOADED, RunOutcome, display_id
@@ -115,6 +115,16 @@ def _handle_duplicate_people(
     if not duplicates:
         return people
 
+    # Immich's people list has no counts, and "largest" decides which record survives.
+    uncounted = set()
+    for name, ps in duplicates.items():
+        for p in ps:
+            if p.get("assetCount") is None:
+                count = fetch_person_asset_count(p["id"])
+                if count is None:
+                    uncounted.add(name)
+                p["assetCount"] = count or 0
+
     def _smaller_duplicate_ids(groups: dict) -> set[str]:
         """IDs of all but the largest person in each duplicate group."""
         return {
@@ -158,6 +168,12 @@ def _handle_duplicate_people(
     # Auto-merge: survivor = largest asset count, rest merge into it inside Immich
     merged = 0
     for name, ps in sorted(duplicates.items()):
+        if name in uncounted:
+            # A merge cannot be undone, so never guess which record should survive.
+            rprint(f"  [red]✗ Not merging {name!r}: its asset counts could not be read from Immich[/red]")
+            if outcome is not None:
+                outcome.run_error("merge_failed")
+            continue
         ordered = sorted(ps, key=lambda x: x.get("assetCount", 0), reverse=True)
         survivor = ordered[0]
         survivor_id = survivor.get("id")

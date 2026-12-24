@@ -26,7 +26,7 @@ from .frigate_api import (
 from .http import RunCancelled, check_stop, request_same_origin
 from .identity import instance_key
 from .image_processing import process_face_mode
-from .immich_api import fetch_full_image
+from .immich_api import PREVIEW_PATH, fetch_full_image
 from .log_config import console
 from .media import MediaError, download_image
 from .outcomes import (
@@ -313,7 +313,7 @@ def _execute_jobs(jobs: list[dict], outcome: RunOutcome) -> None:
                         else:
                             try:
                                 img = download_image(
-                                    f"{Config.IMMICH_URL}/api/assets/{asset['id']}/thumbnail?size=preview&format=JPEG",
+                                    f"{Config.IMMICH_URL}/api/assets/{asset['id']}/{PREVIEW_PATH}",
                                     origin=Config.IMMICH_URL, headers=get_headers(), timeout=30,
                                 )
                             except MediaError as exc:

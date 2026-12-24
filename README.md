@@ -199,7 +199,7 @@ Not provided: there is no run lease (a manual `docker exec ... winnow` can overl
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `IMMICH_URL` | *(required)* | Full URL to your Immich instance |
-| `API_KEY` | *(required)* | Immich API key |
+| `API_KEY` | *(required)* | Immich API key. Minimum permissions: `person.read`, `face.read`, `asset.read`, `asset.view`, `asset.download`; add `person.statistics` to compare duplicate people and `person.merge` for `MERGE_DUPLICATE_PEOPLE` |
 | `FRIGATE_URL` | *(unset)* | Frigate URL — required for face upload; omit to skip |
 
 ### Mode & Strategy
@@ -221,9 +221,9 @@ Not provided: there is no run lease (a manual `docker exec ... winnow` can overl
 | `MERGE_DUPLICATE_PEOPLE` | `false` | When Immich has duplicate entries for the same person (same face split across multiple names), merge their asset pools before processing. Without this, each duplicate group emits a warning and is skipped |
 | `YEARS_FILTER` | `10` | Include images strictly newer than N years; `0` disables the date filter |
 
-Structured search is enabled only when public version discovery reports stable Immich v3.4.2 with a valid complete version DTO; other or unavailable versions use the legacy search contract. This is exact-tag source evidence, not a compatibility interval. Both paths retain client-side filtering using the selected cutoff.
+Structured search is used on stable Immich v3.4.2 and later (checked against the v3.4.2 and v4.0.1 sources). Older, prerelease or undetectable versions use the legacy search contract. Both paths retain client-side filtering using the selected cutoff.
 
-> **Duplicate people detection** — winnow warns at startup if the same name appears on multiple Immich person records (a common side-effect of Immich's face clustering creating separate pools for the same individual). By default (`false`) it logs the duplicates, keeps only the person with the most assets, and skips the rest — no data is changed. Set `MERGE_DUPLICATE_PEOPLE=true` to permanently merge each duplicate group inside Immich (the person with the most assets absorbs the others). **This modifies Immich and cannot be undone.** Only enable it once you've verified the duplicates are actually the same person.
+> **Duplicate people detection** — winnow warns at startup if the same name appears on multiple Immich person records (a common side-effect of Immich's face clustering creating separate pools for the same individual). By default (`false`) it logs the duplicates, keeps only the person with the most assets, and skips the rest — no data is changed. Set `MERGE_DUPLICATE_PEOPLE=true` to permanently merge each duplicate group inside Immich (the person with the most assets absorbs the others; if the counts cannot be read, that group is not merged and the run reports an error). **This modifies Immich and cannot be undone.** Only enable it once you've verified the duplicates are actually the same person.
 
 ### Image Quality
 
@@ -313,7 +313,7 @@ Offline source-derived fixtures cover Frigate v0.18.3 API shapes. These checks a
 
 The people-read refresh enumerates bounded pages instead of silently truncating at the first response. Valid empty results remain a no-op; inaccessible, malformed or interrupted required reads return a nonzero CLI status, and diagnostic partial assets are never submitted for processing. Post-merge re-fetch failures no longer fall back to a stale pre-merge list. Existing merge requests and duplicate-selection policy are unchanged. These read/error changes introduce no tracker migration; source rollback restores the old silent-failure risk and cannot undo remote effects.
 
-On validated stable Immich v3.4.2, candidate search uses structured image/timeline/non-trashed/date filters and opaque cursor pagination. Unknown versions or unsuccessful public version discovery retain legacy search. `MIN_FACE_COUNT` keeps its historical tagged-asset observation semantics: if filtered candidates do not reach a positive threshold, automatic mode performs an additional bounded legacy read for eligibility only. Those observation assets never enter selection; this can add read cost but does not broaden training candidates. Counts are bounded observations, not exact server-wide totals.
+On stable Immich v3.4.2 and later, candidate search uses structured image/timeline/non-trashed/date filters and opaque cursor pagination. Unknown versions or unsuccessful public version discovery retain legacy search. `MIN_FACE_COUNT` keeps its historical tagged-asset observation semantics: if filtered candidates do not reach a positive threshold, automatic mode performs an additional bounded legacy read for eligibility only. Those observation assets never enter selection; this can add read cost but does not broaden training candidates. Counts are bounded observations, not exact server-wide totals.
 
 Automatic mode now persists the observed Frigate training-image counts for all people in one locked tracker read/update/save instead of one full tracker rewrite per person, and skips the write entirely when no stored count changed. The same single count lookup, persistence-before-summary order and capacity decisions are kept; an unavailable lookup still persists nothing. This is a performance change only: it does not infer file ownership, reconcile mappings or change capacity, replacement, retry or reset behavior, and introduces no tracker migration. Dry runs never persist these counts (see below).
 

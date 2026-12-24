@@ -536,6 +536,19 @@ def test_failed_post_merge_refetch_is_truthful(monkeypatch, offline_cli, capsys)
     assert "merged" in out.lower() and "re-fetch failed" in out.lower()
 
 
+@pytest.mark.parametrize("counts, merges", [({"a": 2, "b": 9}, [("b", ["a"])]), ({"a": 2, "b": None}, [])])
+def test_merge_survivor_uses_fetched_counts_and_is_never_guessed(monkeypatch, offline_cli, counts, merges):
+    offline_cli.MERGE_DUPLICATE_PEOPLE = True
+    calls = []
+    monkeypatch.setattr(cli, "fetch_person_asset_count", counts.get)
+    monkeypatch.setattr(cli, "merge_people", lambda *args: calls.append(args) or True)
+    monkeypatch.setattr(cli, "get_people", lambda: [])
+    outcome = cli.RunOutcome()
+    cli._handle_duplicate_people([{"id": "a", "name": "Alice"}, {"id": "b", "name": "Alice"}], outcome=outcome)
+    assert calls == merges
+    assert outcome.errors == ([] if merges else ["merge_failed"])
+
+
 def test_failed_merge_is_an_error_not_clean(monkeypatch, offline_cli):
     offline_cli.MERGE_DUPLICATE_PEOPLE = True
     monkeypatch.setattr(cli, "get_people", lambda: [

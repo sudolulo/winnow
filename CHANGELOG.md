@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Immich v4 support**: structured search was enabled for exactly v3.4.2, so v4 servers fell back to the deprecated flat search. It is now used on every stable release from v3.4.2.
+- **`MERGE_DUPLICATE_PEOPLE` never worked on current Immich**: winnow sent `PUT`, but the endpoint is `POST`. It now uses `POST /people/merge` (or `POST /people/{id}/merge` before v3.2.1) and checks the per-person results, which Immich returns with status 200 even when a merge fails.
+- **The largest duplicate is really the largest**: Immich's people list has no asset counts, so the surviving record was arbitrary. Counts now come from the statistics endpoint, and a group whose counts cannot be read is never merged.
+- **Edited photos are cropped correctly**: Immich reports face boxes for the edited image, but winnow downloaded the unedited one. It now requests the edited rendition.
+- **HEIC and RAW photos keep full resolution**: when the original cannot be decoded, winnow tries Immich's converted full-size image before the preview.
+
 - **Face embeddings failed on pre-Turing NVIDIA GPUs**: cuDNN 9.11 dropped Maxwell, Pascal and Volta, so with the locked cuDNN 9.23 the model loaded but every convolution failed with `CUDNN_BACKEND_API_FAILED` and selection fell back to time spread. The gpu extra now requires `nvidia-cudnn-cu12` 9.10.x (the version the CUDA 12.9 base image ships, supporting Maxwell through Blackwell), and Dependabot ignores cuDNN 9.11 and later.
 
 - **The NVIDIA image could not load InsightFace**: from 1.27, `onnxruntime-gpu` on PyPI is built for CUDA 13 (`libcudart.so.13`), but the gpu image ships CUDA 12.9, so `import onnxruntime` failed and every run logged `InsightFace not installed!` and fell back to time-spread selection without face embeddings. The gpu extra now takes the official CUDA 12.x build of the same release from Microsoft's `onnxruntime-cuda-12` package index (which keeps Maxwell/Pascal/Volta GPUs supported), and every image build now runs `check-inference-stack.py`, which fails the build unless InsightFace and onnxruntime import and, for gpu, the CUDA provider is present and the CUDA 12 libraries load. The index applies to uv (`uv sync`/the image); installing the gpu extra with plain pip needs `--extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/`.
