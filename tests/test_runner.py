@@ -1,5 +1,6 @@
 """Packaged runner lifecycle, private status and health; fake clocks, no sleeps."""
 
+import errno
 import json
 import os
 import queue
@@ -463,17 +464,18 @@ def test_explicit_runtime_directory_must_be_private(base, monkeypatch):
     assert not (private / "status.json").exists()
 
 
-def test_status_write_failure_is_visible_and_not_fatal(base, monkeypatch):
+def test_status_write_failure_is_visible_and_not_fatal(base, monkeypatch, caplog):
     from winnow import runner
 
     writer = _writer(base)
 
     def fail(*args, **kwargs):
-        raise OSError("disk full")
+        raise OSError(errno.ENOSPC, "disk full")
 
     monkeypatch.setattr(runner.os, "replace", fail)
     _write(writer)
     assert writer.errors == ["status_write_failed"]
+    assert "ENOSPC" in caplog.text
     monkeypatch.undo()
     assert not _health(base)[0]
     writer.close()

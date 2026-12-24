@@ -12,13 +12,13 @@ from rich.prompt import Confirm
 from . import __version__
 from .config import Config, _getenv_bool, load_environment
 from .executor import execute_jobs, upload_to_frigate
-from .frigate_api import _get_frigate_url
+from .frigate_api import _get_frigate_url, get_face_settings
 from .http import RunCancelled, check_stop, stop_scope
-from .immich_api import ApiReadError, get_immich_version, get_people, merge_people
+from .immich_api import ApiReadError, fetch_person_asset_count, get_immich_version, get_people, merge_people
 from .jobs import _show_preview, auto_configure, interactive_configure
 from .log_config import console, setup_logging
-from .outcomes import RETRYABLE_FAILURE, SKIPPED, STAGED, UPLOADED, RunOutcome, display_id
-from .selection_errors import SelectionReadError
+from .outcomes import SKIPPED, STAGED, UPLOADED, RunOutcome, display_id
+from .selection_errors import SelectionReadError, target_failure_status
 from .upload_tracker import find_by_crop_dimension, get_person_summary, reset_all_people, reset_person
 
 logger = logging.getLogger(__name__)
@@ -115,6 +115,16 @@ def _handle_duplicate_people(
     if not duplicates:
         return people
 
+    # Immich's people list has no counts, and "largest" decides which record survives.
+    uncounted = set()
+    for name, ps in duplicates.items():
+        for p in ps:
+            if p.get("assetCount") is None:
+                count = fetch_person_asset_count(p["id"])
+                if count is None:
+                    uncounted.add(name)
+                p["assetCount"] = count or 0
+
     def _smaller_duplicate_ids(groups: dict) -> set[str]:
         """IDs of all but the largest person in each duplicate group."""
         return {
@@ -158,6 +168,12 @@ def _handle_duplicate_people(
     # Auto-merge: survivor = largest asset count, rest merge into it inside Immich
     merged = 0
     for name, ps in sorted(duplicates.items()):
+        if name in uncounted:
+            # A merge cannot be undone, so never guess which record should survive.
+            rprint(f"  [red]✗ Not merging {name!r}: its asset counts could not be read from Immich[/red]")
+            if outcome is not None:
+                outcome.run_error("merge_failed")
+            continue
         ordered = sorted(ps, key=lambda x: x.get("assetCount", 0), reverse=True)
         survivor = ordered[0]
         survivor_id = survivor.get("id")
@@ -201,9 +217,11 @@ def _handle_duplicate_people(
 
 
 def _record_selection_diagnostics(outcome: RunOutcome, diagnostics, names: dict) -> None:
-    """Selection-phase target failures are retryable asset failures, never rejections."""
+    """Selection-phase target failures are skips or retryable failures, never rejections."""
     for d in diagnostics:
-        outcome.record(d.person_id, d.asset_id, RETRYABLE_FAILURE, d.reason, name=names.get(d.person_id, ""))
+        outcome.record(
+            d.person_id, d.asset_id, target_failure_status(d.reason), d.reason, name=names.get(d.person_id, ""),
+        )
 
 
 def _report_outcome(outcome: RunOutcome) -> None:
@@ -331,6 +349,12 @@ def _run(outcome: RunOutcome) -> None:
             " preview images (and compute embeddings only with an already-loaded model).[/bold yellow]"
         )
 
+    if get_face_settings()[0] is False:
+        rprint("[bold red]Face recognition is turned off in Frigate, so it cannot accept faces.[/bold red]")
+        if not dry_run:
+            outcome.run_error("frigate_face_recognition_off")
+            return
+
     if not dry_run:
         _run_validated(outcome, auto_mode=auto_mode, dry_run=False)
         return
@@ -390,6 +414,14 @@ def _run_validated(outcome: RunOutcome, *, auto_mode: bool, dry_run: bool) -> No
         )
 
     people = get_people()
+    if summary and not any((p.get("name") or "").strip() for p in people):
+        # Immich drops names when its face data is rebuilt; that must not look like a clean run.
+        rprint(
+            "[bold red]Immich has no named people, but winnow has handled named people before. "
+            "Its face data may have been reset; name the people again in Immich.[/bold red]"
+        )
+        outcome.run_error("no_named_people")
+        return
     if not people:
         rprint("[dim]No people returned by Immich.[/dim]")
         return

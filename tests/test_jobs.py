@@ -137,7 +137,7 @@ def tagged_count_scenario(monkeypatch):
         calls.append((method, url, kwargs))
         if method == "GET":
             assert url.endswith("/api/server/version")
-            body = dict(major=3, minor=4, patch=2 if state.structured else 3,
+            body = dict(major=3, minor=4, patch=2 if state.structured else 1,
                         prerelease=None, featureLevel=2)
         else:
             assert method == "POST" and url.endswith("/api/search/metadata")

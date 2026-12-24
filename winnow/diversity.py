@@ -20,6 +20,7 @@ from . import reconcile
 from .config import Config, get_headers
 from .embeddings import get_embedding, is_embedding_available
 from .http import check_stop
+from .immich_api import PREVIEW_PATH
 from .media import MediaError, download_image
 from .quality import assess_quality
 from .selection_errors import SelectionReadError, TargetEnrichmentError
@@ -174,7 +175,7 @@ def _checked_fetch(fetch, asset_id: str):
 def _fetch_thumbnail(asset_id: str, timeout: int = 10) -> Image.Image | None:
     """Fetch thumbnail from Immich API."""
     try:
-        url = f"{Config.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview&format=JPEG"
+        url = f"{Config.IMMICH_URL}/api/assets/{asset_id}/{PREVIEW_PATH}"
         return download_image(url, origin=Config.IMMICH_URL, headers=get_headers(), timeout=timeout)
     except MediaError:
         return None

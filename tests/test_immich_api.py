@@ -425,10 +425,11 @@ def legacy_discovery(monkeypatch):
 @pytest.mark.parametrize("version, supported", [
     (None, False), ({}, False),
     ({"major": 3, "minor": 4, "patch": 2, "prerelease": None, "featureLevel": 2}, True),
-    ({"major": 3, "minor": 4, "patch": 3, "prerelease": None, "featureLevel": 2}, False),
-    ({"major": 3, "minor": 4, "patch": 2, "prerelease": 0, "featureLevel": 2}, False),
+    ({"major": 3, "minor": 4, "patch": 1, "prerelease": None, "featureLevel": 2}, False),
+    ({"major": 4, "minor": 0, "patch": 1, "prerelease": None, "featureLevel": 5}, True),
+    ({"major": 4, "minor": 0, "patch": 1, "prerelease": 0, "featureLevel": 5}, False),
 ])
-def test_capability_exact_tag_allowlist(version, supported):
+def test_structured_search_needs_a_stable_supported_release(version, supported):
     from winnow import immich_api
     assert immich_api.get_immich_capabilities(version).structured_search is supported
 
@@ -684,3 +685,27 @@ def test_filter_recent_keeps_window_and_skips_undated():
     just_inside, just_outside = _asset(365 * 10 - 1), _asset(365 * 10 + 1)
     assets = [just_inside, just_outside, {"id": "no-date"}, {"id": "bad", "fileCreatedAt": "not-a-date"}]
     assert filter_recent_assets(assets, years=10) == [just_inside]
+
+
+@pytest.mark.parametrize("version, path, ids", [
+    ((4, 0, 1), "/api/people/merge", ["keep", "a", "b"]),
+    ((2, 0, 0), "/api/people/keep/merge", ["a", "b"]),
+])
+@pytest.mark.parametrize("all_merged", [True, False])
+def test_merge_people_contract_and_per_person_results(monkeypatch, version, path, ids, all_merged):
+    from types import SimpleNamespace
+
+    from winnow import immich_api
+    monkeypatch.setattr(immich_api, "discover_immich_capabilities",
+                        lambda: immich_api.ImmichCapabilities(version, ordered_merge=version >= (3, 2, 1)))
+    calls = []
+
+    def request(method, url, **kwargs):
+        calls.append((method, url, kwargs["json"]))
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [
+            {"id": "a", "success": True}, {"id": "b", "success": all_merged}])
+
+    monkeypatch.setattr(immich_api, "request_same_origin", request)
+    assert immich_api.merge_people("keep", ["a", "b"]) is all_merged
+    ((method, url, body),) = calls
+    assert method == "POST" and url.endswith(path) and body == {"ids": ids}

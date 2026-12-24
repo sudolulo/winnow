@@ -1,6 +1,7 @@
 """Frigate upload post-processing: reconciliation and asset enrichment."""
 
 import logging
+import re
 
 from .frigate_api import get_frigate_person_files
 from .http import wait_or_stop
@@ -15,6 +16,10 @@ logger = logging.getLogger(__name__)
 # immediately visible in GET /api/faces — we wait progressively longer
 # rather than hammering the API.
 _RECONCILE_POLL_DELAYS = (1, 2, 4, 8)
+
+# Registering writes "{name}_{timestamp}.webp"; assigning a face in Frigate's UI
+# writes "{name}-{timestamp}.webp", so those are never ours.
+_ASSIGNED_IN_FRIGATE = re.compile(r"-\d+(\.\d+)?\.webp$")
 
 
 def reconcile_frigate_mappings(
@@ -55,7 +60,7 @@ def reconcile_frigate_mappings(
                 person_name,
             )
             return
-        new_files = set(fresh) - known_files_before
+        new_files = {f for f in set(fresh) - known_files_before if not _ASSIGNED_IN_FRIGATE.search(f)}
         if len(new_files) >= target:
             break
 

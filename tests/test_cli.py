@@ -227,11 +227,28 @@ def test_final_consumer_failure_for_every_asset_exits_1(work_cli, capsys):
 
 
 def test_selection_and_final_consumer_same_failure_reported_once(work_cli, capsys):
-    work_cli.jobs = [_job([_diag("bad", reason="target_ambiguous")])]
-    work_cli.execute = _run([("p1", "bad", "retryable_failure", "target_ambiguous"), _STAGED_A])
+    work_cli.jobs = [_job([_diag("bad", reason="target_malformed")])]
+    work_cli.execute = _run([("p1", "bad", "retryable_failure", "target_malformed"), _STAGED_A])
     work_cli.upload = _run([_UPLOADED_A])
     assert cli.main() == 2
-    assert capsys.readouterr().out.count("target_ambiguous") == 1
+    assert capsys.readouterr().out.count("target_malformed") == 1
+
+
+def test_person_tagged_on_several_faces_is_a_skip_not_a_failure(work_cli, capsys):
+    work_cli.jobs = [_job([_diag("bad", reason="target_ambiguous")])]
+    work_cli.execute = _run([_STAGED_A])
+    work_cli.upload = _run([_UPLOADED_A])
+    assert cli.main() == 0
+    assert "target_ambiguous x1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("enabled, code", [(False, 1), (None, 0), (True, 0)])
+def test_run_stops_early_only_when_frigate_face_recognition_is_off(work_cli, monkeypatch, enabled, code):
+    work_cli.jobs = []
+    monkeypatch.setattr(cli, "get_face_settings", lambda: (enabled, 0.9))
+    if enabled is False:
+        monkeypatch.setattr(cli, "get_people", lambda: pytest.fail("Immich read after an unusable Frigate"))
+    assert cli.main() == code
 
 
 def test_aggregate_selection_failure_reports_and_exits_1(work_cli, monkeypatch, capsys):
@@ -536,6 +553,19 @@ def test_failed_post_merge_refetch_is_truthful(monkeypatch, offline_cli, capsys)
     assert "merged" in out.lower() and "re-fetch failed" in out.lower()
 
 
+@pytest.mark.parametrize("counts, merges", [({"a": 2, "b": 9}, [("b", ["a"])]), ({"a": 2, "b": None}, [])])
+def test_merge_survivor_uses_fetched_counts_and_is_never_guessed(monkeypatch, offline_cli, counts, merges):
+    offline_cli.MERGE_DUPLICATE_PEOPLE = True
+    calls = []
+    monkeypatch.setattr(cli, "fetch_person_asset_count", counts.get)
+    monkeypatch.setattr(cli, "merge_people", lambda *args: calls.append(args) or True)
+    monkeypatch.setattr(cli, "get_people", lambda: [])
+    outcome = cli.RunOutcome()
+    cli._handle_duplicate_people([{"id": "a", "name": "Alice"}, {"id": "b", "name": "Alice"}], outcome=outcome)
+    assert calls == merges
+    assert outcome.errors == ([] if merges else ["merge_failed"])
+
+
 def test_failed_merge_is_an_error_not_clean(monkeypatch, offline_cli):
     offline_cli.MERGE_DUPLICATE_PEOPLE = True
     monkeypatch.setattr(cli, "get_people", lambda: [
@@ -553,7 +583,7 @@ def test_ordinary_run_keeps_legacy_reset(monkeypatch, offline_cli, value, expect
     monkeypatch.delenv("DRY_RUN", raising=False)
     monkeypatch.setenv("RESET_PERSON", value)
     calls = []
-    monkeypatch.setattr(cli, "get_person_summary", lambda: {"Alice": {"uploaded": 1, "rejected": 0}})
+    monkeypatch.setattr(cli, "get_person_summary", lambda: {} if calls else {"Alice": {"uploaded": 1, "rejected": 0}})
     monkeypatch.setattr(cli, "reset_all_people", lambda: calls.append(("all",)))
     monkeypatch.setattr(cli, "reset_person", lambda name: calls.append(("one", name)))
     monkeypatch.setattr(cli, "get_people", lambda: [])
@@ -583,7 +613,8 @@ def dry_run_env(tmp_path, monkeypatch):
     for env, path in (("DATA_DIR", data), ("OUTPUT_DIR", output), ("INSIGHTFACE_HOME", models)):
         monkeypatch.setenv(env, str(path))
     for key, value in (("DRY_RUN", "true"), ("RESET_PERSON", "*"), ("MERGE_DUPLICATE_PEOPLE", "true"),
-                       ("MIN_FACE_COUNT", "0"), ("AUTO_MODE", "true"), ("ENABLE_CACHE", "true")):
+                       ("MIN_FACE_COUNT", "0"), ("AUTO_MODE", "true"), ("ENABLE_CACHE", "true"),
+                       ("IMMICH_URL", "http://immich.test"), ("API_KEY", "test-key")):
         monkeypatch.setenv(key, value)
     for key in ("STRATEGY", "LIMIT", "TRACE_CROP_SIZE", "ONLY_PEOPLE", "SKIP_PEOPLE"):
         monkeypatch.delenv(key, raising=False)
@@ -693,3 +724,13 @@ def test_dry_run_with_selection_failure_exits_1_without_mutation(dry_run_env, mo
     assert cli.main() == 1
     assert dry_run_env.mutations == []
     assert _tree(dry_run_env.root) == before
+
+
+@pytest.mark.parametrize("people", [[], [{"id": "p1", "name": ""}]])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_losing_every_known_name_is_an_error_not_a_clean_run(monkeypatch, offline_cli, people, tracked):
+    summary = {"Alice": {"uploaded": 1, "rejected": 0, "frigate_count": 1}} if tracked else {}
+    monkeypatch.setattr(cli, "get_person_summary", lambda: summary)
+    monkeypatch.setattr(cli, "get_people", lambda: people)
+    monkeypatch.setattr(cli, "auto_configure", lambda *a, **k: [])
+    assert cli.run_once().errors == (["no_named_people"] if tracked else [])

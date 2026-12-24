@@ -1,4 +1,4 @@
-"""Frigate v0.18.3 contract: https://github.com/blakeblackshear/frigate/blob/v0.18.3/frigate/api/classification.py"""
+"""Frigate v0.18.4 contract: https://github.com/blakeblackshear/frigate/blob/v0.18.4/frigate/api/classification.py"""
 
 import pytest
 import requests
@@ -82,3 +82,60 @@ def test_delete_posts_exact_ids(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0] == ("POST", "http://frigate.test/api/faces/A%20B/delete")
     assert calls[0][1]["json"] == {"ids": ["a.webp", "b.webp"]}
+
+
+def _frigate(monkeypatch, listing):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    monkeypatch.setattr(
+        frigate_api, "request_same_origin",
+        lambda method, url, **k: Response(listing if method == "GET" else {"success": True}),
+    )
+
+
+@pytest.mark.parametrize("name, folder", [("Ann ", "Ann"), ("A/B", "AB"), ("J.R.", "J.R")])
+def test_files_are_found_under_the_folder_name_frigate_cleans(monkeypatch, name, folder):
+    # Folders made by older Frigate versions keep the raw name, so both are read.
+    _frigate(monkeypatch, {folder: ["new.webp"], name: ["old.webp"], "train": []})
+    assert sorted(frigate_api.get_frigate_person_files(name)) == ["new.webp", "old.webp"]
+
+
+@pytest.mark.parametrize("still_listed, deleted", [(["old.webp"], False), ([], True)])
+def test_delete_is_confirmed_when_frigate_cleans_the_name(monkeypatch, still_listed, deleted):
+    # Frigate answers 200 even when the file is in the raw-named folder it cannot reach.
+    _frigate(monkeypatch, {"Ann ": still_listed})
+    assert frigate_api.delete_frigate_person_files("Ann ", ["old.webp"]) is deleted
+
+
+def test_recognize_distinguishes_a_model_that_is_still_building(monkeypatch, tmp_path):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    crop = tmp_path / "crop.jpg"
+    crop.write_bytes(b"x")
+    body = {"success": False, "message": "No face was recognized."}
+    monkeypatch.setattr(frigate_api, "request_same_origin", lambda *a, **k: Response(body))
+    with pytest.raises(frigate_api.FrigateModelNotReady):
+        frigate_api.recognize_face(str(crop))
+    body["message"] = "No face was detected."
+    assert frigate_api.recognize_face(str(crop)) is None
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"face_recognition": {"enabled": True, "recognition_threshold": 0.8}}, (True, 0.8)),
+    ({"face_recognition": {"enabled": False}}, (False, 0.9)),
+    ({}, (None, 0.9)),
+    ({"face_recognition": {"enabled": "yes", "recognition_threshold": 5}}, (None, 0.9)),
+])
+def test_face_settings_read_only_valid_values(monkeypatch, body, expected):
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
+    monkeypatch.setattr(frigate_api, "request_same_origin", lambda *a, **k: Response(body))
+    assert frigate_api.get_face_settings() == expected
+
+
+def test_faces_assigned_in_frigate_during_a_run_are_not_claimed(monkeypatch):
+    from winnow import reconcile
+
+    recorded = []
+    files = ["Ann_1766600000.5.webp", "Ann-1766600001.5.webp"]
+    monkeypatch.setattr(reconcile, "get_frigate_person_files", lambda name: files)
+    monkeypatch.setattr(reconcile, "record_frigate_files_batch", lambda name, m: recorded.append(m))
+    reconcile.reconcile_frigate_mappings("Ann", set(), [("0.jpg", "a")])
+    assert recorded == [{"Ann_1766600000.5.webp": "a"}]
