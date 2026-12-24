@@ -294,6 +294,33 @@ def _scale_bbox_to_thumbnail(
     return bbox
 
 
+def _scale_bbox_to_original(
+    bbox: tuple[float, float, float, float],
+    asset: dict,
+    person_id: str | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Scale a face bbox to original-image pixels, or None if either size is unknown."""
+    width, height = asset.get("width"), asset.get("height")
+    if not width or not height:
+        return None
+    for person in asset.get("people", []):
+        if person_id and person.get("id") != person_id:
+            continue
+        faces = person.get("faces", [])
+        if faces:
+            meta_w = faces[0].get("imageWidth")
+            meta_h = faces[0].get("imageHeight")
+            if not meta_w or not meta_h:
+                return None
+            # The asset size may be stored unrotated; the face's is as displayed.
+            if (width > height and meta_w < meta_h) or (width < height and meta_w > meta_h):
+                width, height = height, width
+            x1, y1, x2, y2 = bbox
+            scale_x, scale_y = width / meta_w, height / meta_h
+            return (x1 * scale_x, y1 * scale_y, x2 * scale_x, y2 * scale_y)
+    return None
+
+
 # =============================================================================
 # Embedding Collection
 # =============================================================================
@@ -359,6 +386,7 @@ def _select_by_embedding(
     processed = 0
 
     seen_ids = set()
+    rejected_ids = set()
 
     def process_batch(batch):
         # Keep all Future and image references local to this call so they are
@@ -401,13 +429,16 @@ def _select_by_embedding(
                         continue
                     confidence = _get_face_confidence(asset, person_id=person_id)
                     face_bbox = _get_face_bbox(asset, person_id=person_id)
-                    thumbnail_bbox = (
-                        _scale_bbox_to_thumbnail(face_bbox, img, asset, person_id)
+                    # The bbox is only used for the size check, which judges the
+                    # original (the crop's source), else the preview.
+                    size_bbox = (
+                        _scale_bbox_to_original(face_bbox, asset, person_id)
+                        or _scale_bbox_to_thumbnail(face_bbox, img, asset, person_id)
                         if face_bbox is not None else None
                     )
                     quality = assess_quality(
                         img,
-                        face_bbox=thumbnail_bbox,
+                        face_bbox=size_bbox,
                         confidence=confidence,
                         blur_threshold=Config.BLUR_THRESHOLD,
                         min_face_px=Config.MIN_FACE_WIDTH,
@@ -415,6 +446,7 @@ def _select_by_embedding(
                     )
                     if not quality.passed:
                         quality_filtered += 1
+                        rejected_ids.add(asset["id"])
                         logger.debug("Quality filtered %s: %s", asset["id"], quality.reason)
                         continue
 
@@ -471,8 +503,8 @@ def _select_by_embedding(
 
     if not embeddings:
         logger.warning("No valid embeddings found. Falling back to time spread.")
-        failed_ids = {error.asset_id for error in crop_failures}
-        remaining = [asset for asset in assets if asset["id"] not in failed_ids]
+        excluded_ids = rejected_ids | {error.asset_id for error in crop_failures}
+        remaining = [asset for asset in assets if asset["id"] not in excluded_ids]
         if not remaining and crop_failures:
             raise SelectionReadError(list(crop_failures))
         return _select_time_spread(remaining, limit)

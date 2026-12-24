@@ -287,6 +287,25 @@ def test_time_spread_includes_first_and_last():
     assert ids[-1] == 99
 
 
+# ── fallback when nothing could be embedded ────────────────────────────────────
+
+def test_fallback_never_returns_photos_that_failed_the_quality_checks(monkeypatch):
+    from types import SimpleNamespace
+
+    from winnow import diversity
+
+    verdicts = iter([False, True, False])
+    monkeypatch.setattr(diversity, "assess_quality", lambda *a, **k: SimpleNamespace(
+        passed=next(verdicts), reason="blurry", blur_score=1.0,
+    ))
+    monkeypatch.setattr(diversity, "get_embedding", lambda *a, **k: None)
+    assets = [_asset_with_face(asset_id) for asset_id in ("blurry1", "good", "blurry2")]
+    selected = diversity._select_by_embedding(
+        assets, 2, person_id="p1", fetch_fn=lambda _id: Image.new("RGB", (100, 100)),
+    )
+    assert [asset["id"] for asset in selected] == ["good"]
+
+
 # ── _cluster_aware_selection ───────────────────────────────────────────────────
 
 def test_cluster_selection_returns_exact_limit(monkeypatch):
@@ -334,3 +353,40 @@ def test_cluster_selection_hard_example_weighting_accepted(monkeypatch):
     conf = [0.7 if i % 2 == 0 else 0.95 for i in range(20)]
     result = _cluster_aware_selection(embs, candidates, limit=5, confidence_scores=conf)
     assert len(result) == 5
+
+
+# ── face-size filter ───────────────────────────────────────────────────────────
+
+def _passes_size_filter(monkeypatch, face_px, **asset_size):
+    """Run a square face in a 400x200 preview through selection, beside a large one.
+
+    The large face keeps selection off the all-filtered time-spread fallback.
+    """
+    from winnow import diversity
+
+    monkeypatch.setattr(diversity.Config, "MIN_FACE_WIDTH", 90)
+    vectors = {"candidate": np.array([1.0, 0.0]), "large": np.array([0.0, 1.0])}
+    monkeypatch.setattr(diversity, "get_embedding", lambda _img, asset_id, **_: vectors[asset_id])
+    pixels = np.random.default_rng(0).integers(0, 200, (200, 400, 3), dtype=np.uint8)
+    pixels[..., 0] += 50  # a colour cast, so the grayscale/IR filter passes it
+    assets = []
+    for asset_id, side in (("candidate", face_px), ("large", 150)):
+        asset = _asset_with_face(asset_id, x1=10, y1=10, x2=10 + side, y2=10 + side, img_w=400, img_h=200)
+        asset.update(asset_size)
+        assets.append(asset)
+    selected = diversity._select_by_embedding(
+        assets, 2, person_id="p1", fetch_fn=lambda _id: Image.fromarray(pixels),
+    )
+    return "candidate" in [asset["id"] for asset in selected]
+
+
+@pytest.mark.parametrize("width,height", [(1600, 800), (800, 1600)], ids=["upright", "rotated"])
+def test_face_size_is_judged_in_the_original_image(monkeypatch, width, height):
+    assert _passes_size_filter(monkeypatch, 30, width=width, height=height)  # 120px original
+    assert not _passes_size_filter(monkeypatch, 20, width=width, height=height)  # 80px original
+
+
+@pytest.mark.parametrize("size", [{}, {"width": 0, "height": None}], ids=["absent", "empty"])
+def test_face_size_falls_back_to_preview_without_asset_dimensions(monkeypatch, size):
+    assert _passes_size_filter(monkeypatch, 100, **size)
+    assert not _passes_size_filter(monkeypatch, 50, **size)
