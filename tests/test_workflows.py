@@ -3,18 +3,22 @@
 * Every publishing job transitively needs the reusable quality gate and builds
   the one immutable SHA the workflow's `source` job resolved; actions are
   SHA-pinned and no `run:` step interpolates `${{ }}` expressions.
-* The source / tag / merge shell steps fail closed, executed locally against a
-  throwaway git repository with a fake docker; nothing contacts a network.
+* Workflows run on Gitea only, and Docker work runs on the privileged runner.
+* The source, tagging and release steps fail closed, executed locally against a
+  throwaway git repository, a fake docker and a loopback API server.
 
 Workflows are read with a small stdlib-only YAML-subset reader.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -23,15 +27,14 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 QUALITY = "./.github/workflows/quality.yml"
 
-IMAGE_JOBS = ["build", "merge", "build-cpu", "build-rocm", "build-intel"]
+IMAGES = "./.github/workflows/images.yml"
 EXPECTED_PUBLISHERS = {
-    "docker-publish.yml": set(IMAGE_JOBS),
-    "release.yml": {"release", *IMAGE_JOBS},
+    "docker-publish.yml": {"images"},
+    "release.yml": {"release", "images"},
 }
 
-REGISTRY = "ghcr.io"
-IMAGE_NAME = "sudolulo/winnow"
-IMAGE = f"{REGISTRY}/{IMAGE_NAME}"
+GHCR_IMAGE = "ghcr.io/sudolulo/winnow"
+GITEA_IMAGE = "git.arch.fyi/flan/winnow"
 
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 
@@ -354,8 +357,9 @@ def hygiene_problems(wf: dict) -> list[str]:
 # secret-scan.yml is deliberately not listed: it pins its own checkout commit and
 # runs Gitleaks from a digest-pinned container (`docker://...@sha256:`), which the
 # 40-hex action-pin hygiene rule above does not model.
-ALL_WORKFLOWS = ["test.yml", "lint.yml", "release.yml", "docker-publish.yml", "quality.yml"]
+ALL_WORKFLOWS = ["test.yml", "lint.yml", "release.yml", "docker-publish.yml", "quality.yml", "images.yml"]
 PUBLICATION_WORKFLOWS = ["release.yml", "docker-publish.yml"]
+REUSABLE_WORKFLOWS = ["quality.yml", "images.yml"]
 
 
 # --------------------------------------------------------------------------
@@ -364,7 +368,13 @@ PUBLICATION_WORKFLOWS = ["release.yml", "docker-publish.yml"]
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_PUBLISHERS))
 def test_every_publication_job_is_gated_on_the_published_sha(name):
-    assert gate_problems(load(name), EXPECTED_PUBLISHERS[name]) == []
+    wf = load(name)
+    assert gate_problems(wf, EXPECTED_PUBLISHERS[name]) == []
+    assert jobs_of(wf)["images"]["uses"] == IMAGES
+
+
+def test_release_images_wait_for_the_release():
+    assert "release" in ancestors(jobs_of(load("release.yml")), "images")
 
 
 @pytest.mark.parametrize("name", ALL_WORKFLOWS)
@@ -372,20 +382,68 @@ def test_no_lock_regeneration_visibility_mutation_or_unpinned_actions(name):
     assert hygiene_problems(load(name)) == []
 
 
-@pytest.mark.parametrize("name", ["docker-publish.yml", "release.yml", "quality.yml"])
+@pytest.mark.parametrize("name", PUBLICATION_WORKFLOWS + REUSABLE_WORKFLOWS)
 def test_no_run_step_in_publication_workflows_interpolates_expressions(name):
-    # Expressions and step outputs reach shell only through `env:`; no allow-list is
-    # needed (registry and image name come from the workflow env as $REGISTRY/$IMAGE_NAME).
+    # Expressions and step outputs reach shell only through `env:`; no allow-list is needed.
     offenders = [(job, step.get("name")) for job, step in all_steps(load(name)) if "${{" in str(step.get("run", ""))]
     assert offenders == []
 
 
-def test_release_image_jobs_are_copies_of_docker_publish_ignoring_needs():
-    release, docker = jobs_of(load("release.yml")), jobs_of(load("docker-publish.yml"))
-    for job in IMAGE_JOBS:
-        assert {k: v for k, v in release[job].items() if k != "needs"} == {
-            k: v for k, v in docker[job].items() if k != "needs"
-        }, job
+@pytest.mark.parametrize("name", REUSABLE_WORKFLOWS)
+def test_reusable_workflows_run_only_when_called_and_cannot_hide_a_failure(name):
+    wf = load(name)
+    assert set(wf["on"]) == {"workflow_call"}
+    for job_name, job in jobs_of(wf).items():
+        assert "if" not in job, job_name
+        assert not any(continue_on_error_set(node) for node in [job, *steps_of(job)]), job_name
+        refs = [(s.get("with") or {}).get("ref") for s in checkout_steps(job)]
+        assert all(ref == "${{ inputs.sha }}" for ref in refs), job_name
+
+
+def test_images_are_built_once_for_both_registries_and_tagged_after_every_build():
+    wf = load("images.yml")
+    jobs = jobs_of(wf)
+    builds = [(name, s["with"]) for name, s in all_steps(wf)
+              if str(s.get("uses", "")).startswith("docker/build-push-action@")]
+    assert [name for name, _ in builds] == ["build"]
+    assert wf["env"]["GHCR_IMAGE"] == GHCR_IMAGE
+    assert wf["env"]["GITEA_IMAGE"] == GITEA_IMAGE
+    assert builds[0][1]["tags"].split("\n")[:2] == ["${{ env.GHCR_IMAGE }}", "${{ env.GITEA_IMAGE }}"]
+    assert builds[0][1]["context"] == "."
+    rows = jobs["build"]["strategy"]["matrix"]["include"]
+    assert {(r["variant"], r["platform"]) for r in rows} == {
+        ("gpu", "linux/amd64"), ("rocm", "linux/amd64"), ("intel", "linux/amd64"),
+        ("cpu", "linux/amd64"), ("cpu", "linux/arm64"),
+    }
+    assert set(jobs["build"]["outputs"]) == {r["id"] for r in rows}
+    assert needs_of(jobs["publish"]) == ["build"]
+
+
+def test_docker_jobs_use_the_privileged_runner_and_never_prune_it():
+    # The privileged runner's Docker daemon is shared with other repositories.
+    for name in ALL_WORKFLOWS:
+        for job_name, job in jobs_of(load(name)).items():
+            if job.get("uses"):
+                continue
+            runs = "\n".join(str(s.get("run", "")) for s in steps_of(job))
+            docker = bool(re.search(r"^\s*docker\s", runs, re.M)) or any(
+                str(s.get("uses", "")).startswith("docker/") for s in steps_of(job))
+            assert job["runs-on"] == ("ubuntu-privileged" if docker else "ubuntu-latest"), (name, job_name)
+            assert "prune" not in runs, (name, job_name)
+
+
+@pytest.mark.parametrize("name", ["test.yml", "lint.yml", "secret-scan.yml", *PUBLICATION_WORKFLOWS])
+def test_no_job_runs_on_github(name):
+    # Jobs that need a skipped job are skipped too, so guarding the first jobs is enough
+    # and no publishing job needs an `if:` of its own.
+    first = [job for job in jobs_of(load(name)).values() if not needs_of(job)]
+    assert first
+    assert all(job.get("if") == "github.server_url != 'https://github.com'" for job in first)
+
+
+@pytest.mark.parametrize("name", PUBLICATION_WORKFLOWS)
+def test_a_running_publication_is_never_cancelled(name):
+    assert load(name)["concurrency"]["cancel-in-progress"] is False
 
 
 def test_workflows_live_where_gitea_reads_them():
@@ -403,13 +461,6 @@ def find_step(wf: dict, job: str, step_id: str) -> dict:
         if step.get("id") == step_id:
             return step
     raise AssertionError(f"step {step_id} not found in job {job}")
-
-
-def find_named_step(wf: dict, job: str, name: str) -> dict:
-    for step in steps_of(jobs_of(wf)[job]):
-        if step.get("name") == name:
-            return step
-    raise AssertionError(f"step {name!r} not found in job {job}")
 
 
 def _parse_output(text: str) -> dict:
@@ -438,8 +489,6 @@ def run_script(script: str, *, cwd: Path, tmp: Path, env: dict | None = None) ->
     full_env = {
         "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
         "GITHUB_OUTPUT": str(out),
-        "REGISTRY": REGISTRY,
-        "IMAGE_NAME": IMAGE_NAME,
         **(env or {}),
     }
     proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
@@ -487,71 +536,117 @@ def test_changelog_extraction_uses_version_from_env(tmp_path):
     assert out["NOTES"] == ""
 
 
-def _fake_docker(tmp_path):
-    bindir = tmp_path / "bin"
-    bindir.mkdir(exist_ok=True)
-    log = tmp_path / "docker_args"
-    fake = bindir / "docker"
-    fake.write_text(f'#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done > "{log}"\n')
-    fake.chmod(0o755)
-    return log
-
-
-def _step_env(step, outputs):
-    env = {}
-    for key, value in step["env"].items():
-        m = re.fullmatch(r"\$\{\{\s*steps\.[A-Za-z0-9_-]+\.outputs\.([A-Za-z_]+)\s*\}\}", value)
-        assert m, f"unexpected env value {value!r}"
-        env[key] = outputs[m.group(1)]
-    return env
-
-
 @needs_bash
 @pytest.mark.parametrize("name", PUBLICATION_WORKFLOWS)
-@pytest.mark.parametrize(
-    ("source_tag", "want_tags", "want_inspect"),
-    [
-        ("v1.2.3", [f"{IMAGE}:latest", f"{IMAGE}:v1.2.3"], f"{IMAGE}:latest"),
-        ("", [f"{IMAGE}:dev"], f"{IMAGE}:dev"),
-    ],
-)
-def test_merge_passes_tags_as_separate_arguments(name, source_tag, want_tags, want_inspect, tmp_path):
-    log = _fake_docker(tmp_path)
-    wf = load(name)
-    tags_step = find_step(wf, "merge", "tags")
-    assert tags_step["env"] == {"INPUT_TAG": "${{ needs.source.outputs.tag }}"}
-    rc, outputs, out = run_script(tags_step["run"], cwd=tmp_path, tmp=tmp_path, env={"INPUT_TAG": source_tag})
-    assert rc == 0, out
-    assert outputs["inspect_tag"] == want_inspect
+@pytest.mark.parametrize("missing", ["GHCR_TOKEN", "REGISTRY_TOKEN"])
+def test_missing_registry_secret_stops_the_run_and_is_named(name, missing, tmp_path):
+    step = steps_of(jobs_of(load(name))["source"])[0]
+    env = {"GHCR_TOKEN_SET": "yes", "REGISTRY_TOKEN_SET": "yes"}
+    assert set(step["env"]) == set(env)
+    assert run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env=env)[0] == 0
+    rc, _, log = run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env={**env, f"{missing}_SET": "no"})
+    assert rc != 0
+    assert f"{missing} is not set" in log
 
-    digests = tmp_path / "digests"
-    digests.mkdir()
-    (digests / "aaa").write_text("")
-    (digests / "bbb").write_text("")
-    create = find_named_step(wf, "merge", "Create and push multi-arch manifest")
-    rc, _, out = run_script(create["run"], cwd=digests, tmp=tmp_path, env=_step_env(create, outputs))
-    assert rc == 0, out
-    want = ["buildx", "imagetools", "create"]
-    for tag in want_tags:
-        want += ["-t", tag]
-    want += [f"{IMAGE}@sha256:aaa", f"{IMAGE}@sha256:bbb"]
-    assert log.read_text().splitlines() == want
 
-    inspect = find_named_step(wf, "merge", "Inspect image")
-    rc, _, out = run_script(inspect["run"], cwd=tmp_path, tmp=tmp_path, env=_step_env(inspect, outputs))
-    assert rc == 0, out
-    assert log.read_text().splitlines() == ["buildx", "imagetools", "inspect", want_inspect]
+DIGESTS = {name: f"sha256:{char * 64}" for name, char in
+           [("GPU", "a"), ("CPU_AMD64", "b"), ("CPU_ARM64", "c"), ("ROCM", "d"), ("INTEL", "e")]}
+
+
+def _tag_images(tmp_path, tag, inspect='echo "sha256:same"', **digests):
+    """Run the tagging step with a fake docker; return its exit code and the `create` calls."""
+    log = tmp_path / "docker_args"
+    log.write_text("")
+    (tmp_path / "bin").mkdir()
+    fake = tmp_path / "bin" / "docker"
+    fake.write_text(f'#!/bin/bash\nif [ "$3" = inspect ]; then {inspect}; else echo "$*" >> "{log}"; fi\n')
+    fake.chmod(0o755)
+    step = find_step(load("images.yml"), "publish", "tags")
+    env = {"GHCR_IMAGE": GHCR_IMAGE, "GITEA_IMAGE": GITEA_IMAGE, "TAG": tag, **DIGESTS, **digests}
+    rc, _, _ = run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env=env)
+    return rc, log.read_text().splitlines()
 
 
 @needs_bash
-def test_merge_fails_without_digests(tmp_path):
-    _fake_docker(tmp_path)
-    create = find_named_step(load("release.yml"), "merge", "Create and push multi-arch manifest")
-    empty = tmp_path / "digests"
-    empty.mkdir()
-    rc, _, _ = run_script(create["run"], cwd=empty, tmp=tmp_path, env={"IMAGE_TAGS": f"{IMAGE}:latest"})
+@pytest.mark.parametrize(
+    ("tag", "want"),
+    [
+        ("", [["dev"], ["dev-cpu"], ["dev-rocm"], ["dev-intel"]]),
+        ("v1.2.3", [["latest", "v1.2.3"], ["cpu", "v1.2.3-cpu"], ["rocm", "v1.2.3-rocm"], ["intel", "v1.2.3-intel"]]),
+    ],
+)
+def test_both_registries_get_the_same_tags_and_digests(tag, want, tmp_path):
+    sources = [["GPU"], ["CPU_AMD64", "CPU_ARM64"], ["ROCM"], ["INTEL"]]
+    expected = [
+        " ".join(["buildx imagetools create", *(f"-t {image}:{t}" for t in tags),
+                  *(f"{image}@{DIGESTS[name]}" for name in names)])
+        for tags, names in zip(want, sources, strict=True)
+        for image in (GHCR_IMAGE, GITEA_IMAGE)
+    ]
+    assert _tag_images(tmp_path, tag) == (0, expected)
+
+
+@needs_bash
+def test_no_tag_moves_when_a_build_reported_no_digest(tmp_path):
+    rc, calls = _tag_images(tmp_path, "v1.2.3", INTEL="")
     assert rc != 0
-    assert not (tmp_path / "docker_args").exists()
+    assert calls == []
+
+
+@needs_bash
+def test_tagging_fails_when_registries_serve_different_images(tmp_path):
+    rc, _ = _tag_images(tmp_path, "", inspect='echo "sha256:${*: -1}"')
+    assert rc != 0
+
+
+@needs_bash
+def test_gitea_release_is_created_once_and_api_errors_fail(tmp_path):
+    releases, posts, failing = {}, [], []
+
+    class Api(BaseHTTPRequestHandler):
+        def _reply(self, status, body):
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            tag = self.path.removeprefix("/api/v1/repos/flan/winnow/releases/tags/")
+            if failing:
+                self._reply(500, {})
+            else:
+                self._reply(200 if tag in releases else 404, releases.get(tag, {}))
+
+        def do_POST(self):
+            assert self.path == "/api/v1/repos/flan/winnow/releases"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posts.append((self.headers["Authorization"], body))
+            releases[body["tag_name"]] = {"id": 1}
+            self._reply(201, {"id": 1})
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    step = find_step(load("release.yml"), "release", "publish")
+    env = {
+        # Gitea's server_url may end in a slash.
+        "SERVER_URL": f"http://127.0.0.1:{server.server_port}/", "REPOSITORY": "flan/winnow", "TOKEN": "job-token",
+        "RELEASE_TAG": "v1.2.3", "RELEASE_SHA": "a" * 40, "RELEASE_NOTES": '- "quoted" `notes`\n- two\n',
+    }
+    try:
+        for _ in range(2):
+            rc, _, log = run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env=env)
+            assert rc == 0, log
+        failing.append(True)
+        assert run_script(step["run"], cwd=tmp_path, tmp=tmp_path, env=env)[0] != 0
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert posts == [("token job-token", {
+        "tag_name": "v1.2.3", "target_commitish": "a" * 40, "name": "Release v1.2.3",
+        "body": '- "quoted" `notes`\n- two', "draft": False, "prerelease": False,
+    })]
 
 
 def _git(cwd: Path, *args: str, env: dict) -> str:

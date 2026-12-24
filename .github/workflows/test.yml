@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.server_url != 'https://github.com' # GitHub is only a mirror
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -34,7 +35,7 @@ jobs:
         run: uv lock --check
 
       - name: Install OpenCV runtime libraries
-        # GitHub's ubuntu-latest runs as a non-root user; Gitea runners may be root.
+        # Runner images may start as root or not.
         # Prefix apt with sudo only when not already root so both work.
         run: |
           SUDO=""

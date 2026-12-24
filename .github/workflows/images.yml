@@ -1,0 +1,216 @@
+name: Build and publish images
+
+# Reusable publication step, called by docker-publish.yml (dev push) and
+# release.yml (v* tag) after their quality gate, never triggered on its own.
+# Each variant is built once and that one result is pushed by digest to both
+# registries. Tags move only in the last job, after every variant has built.
+#
+# These jobs use the host Docker daemon of a runner shared with other
+# repositories: remove only what the job itself created, never prune.
+# The runner ends any job after 1 hour, so each architecture is its own job and
+# the build step stops early enough for the cleanup step to run.
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+        description: "Immutable 40-hex commit SHA that passed the quality gate"
+      tag:
+        type: string
+        required: false
+        default: ""
+        description: "Release tag (vX.Y.Z); empty for dev images"
+      build_version:
+        type: string
+        required: true
+        description: "Version recorded in the image label"
+    secrets:
+      GHCR_TOKEN:
+        required: true
+      REGISTRY_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  GHCR_IMAGE: ghcr.io/sudolulo/winnow
+  GITEA_IMAGE: git.arch.fyi/flan/winnow
+  CACHE_IMAGE: git.arch.fyi/flan/winnow-buildcache
+
+jobs:
+  build:
+    name: Build ${{ matrix.id }}
+    runs-on: ubuntu-privileged
+    permissions:
+      contents: read
+    strategy:
+      # Let the other variants finish, so a rerun repeats only the failed one.
+      fail-fast: false
+      matrix:
+        include:
+          - id: gpu
+            variant: gpu
+            platform: linux/amd64
+          - id: cpu_amd64
+            variant: cpu
+            platform: linux/amd64
+          - id: cpu_arm64
+            variant: cpu
+            platform: linux/arm64
+          - id: rocm
+            variant: rocm
+            platform: linux/amd64
+          - id: intel
+            variant: intel
+            platform: linux/amd64
+    # Each matrix job sets only the output named after its own id.
+    outputs:
+      gpu: ${{ steps.digest.outputs.gpu }}
+      cpu_amd64: ${{ steps.digest.outputs.cpu_amd64 }}
+      cpu_arm64: ${{ steps.digest.outputs.cpu_arm64 }}
+      rocm: ${{ steps.digest.outputs.rocm }}
+      intel: ${{ steps.digest.outputs.intel }}
+    steps:
+      - name: Checkout gated source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Verify checkout is the gated SHA
+        env:
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha input is not a 40-hex commit id"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] || { echo "::error::checked-out HEAD differs from the gated SHA"; exit 1; }
+
+      - name: Set up QEMU
+        if: matrix.platform == 'linux/arm64'
+        uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
+        with:
+          platforms: arm64
+          cache-image: false
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          cleanup: false
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: sudolulo
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Log in to git.arch.fyi
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: git.arch.fyi
+          username: flan
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Build once and push by digest to both registries
+        id: build
+        timeout-minutes: 55
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        env:
+          # The build record is uploaded as an artifact, which is unproven on Gitea.
+          DOCKER_BUILD_SUMMARY: "false"
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VARIANT=${{ matrix.variant }}
+            VERSION=${{ inputs.build_version }}
+          cache-from: type=registry,ref=${{ env.CACHE_IMAGE }}:${{ matrix.id }}
+          cache-to: type=registry,ref=${{ env.CACHE_IMAGE }}:${{ matrix.id }},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+          tags: |
+            ${{ env.GHCR_IMAGE }}
+            ${{ env.GITEA_IMAGE }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record digest
+        id: digest
+        env:
+          ID: ${{ matrix.id }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected image digest"; exit 1; }
+          echo "$ID=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Remove this job's builder
+        if: always() && steps.buildx.outputs.name != ''
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: docker buildx rm --force "$BUILDER"
+
+  publish:
+    name: Tag images in both registries
+    runs-on: ubuntu-privileged
+    timeout-minutes: 15
+    needs: build
+    permissions:
+      contents: read
+    steps:
+      - name: Log in to ghcr.io
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: sudolulo
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Log in to git.arch.fyi
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: git.arch.fyi
+          username: flan
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Point tags at the built digests
+        id: tags
+        env:
+          TAG: ${{ inputs.tag }}
+          GPU: ${{ needs.build.outputs.gpu }}
+          CPU_AMD64: ${{ needs.build.outputs.cpu_amd64 }}
+          CPU_ARM64: ${{ needs.build.outputs.cpu_arm64 }}
+          ROCM: ${{ needs.build.outputs.rocm }}
+          INTEL: ${{ needs.build.outputs.intel }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          # Check every digest before moving any tag.
+          for digest in "$GPU" "$CPU_AMD64" "$CPU_ARM64" "$ROCM" "$INTEL"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "a build did not report an image digest"
+          done
+          # tag_image "<tags>" <digest>...: same tags, same digests, both registries.
+          tag_image() {
+            local tags="$1" image tag digest args want="" got
+            shift
+            for image in "$GHCR_IMAGE" "$GITEA_IMAGE"; do
+              args=()
+              for tag in $tags; do args+=(-t "$image:$tag"); done
+              for digest in "$@"; do args+=("$image@$digest"); done
+              docker buildx imagetools create "${args[@]}"
+              got=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:${tags%% *}")
+              echo "$image: $tags -> $got"
+              [ -n "$got" ] && [ "$got" = "${want:=$got}" ] || fail "registries serve different images for: $tags"
+            done
+          }
+          if [ -n "$TAG" ]; then
+            tag_image "latest $TAG" "$GPU"
+            tag_image "cpu $TAG-cpu" "$CPU_AMD64" "$CPU_ARM64"
+            tag_image "rocm $TAG-rocm" "$ROCM"
+            tag_image "intel $TAG-intel" "$INTEL"
+          else
+            tag_image "dev" "$GPU"
+            tag_image "dev-cpu" "$CPU_AMD64" "$CPU_ARM64"
+            tag_image "dev-rocm" "$ROCM"
+            tag_image "dev-intel" "$INTEL"
+          fi
