@@ -93,7 +93,7 @@ def cache_env(tmp_path, monkeypatch):
 
     calls = []
 
-    def compute(img_pil):
+    def compute(img_pil, target_box=None):
         calls.append(img_pil.size)
         return np.arange(4.0) + len(calls)
 

@@ -254,7 +254,7 @@ def _selection_processing(monkeypatch, embedded):
     monkeypatch.setattr(diversity, "assess_quality", lambda *a, **kw: SimpleNamespace(passed=True, blur_score=1.0))
     monkeypatch.setattr(diversity, "_crop_face_from_thumbnail", lambda image, asset, **kw: image.crop((0, 0, 8, 8)))
 
-    def embedding(image, asset_id, *, cache_identity=None):
+    def embedding(image, asset_id, *, cache_identity=None, target_box=None):
         embedded.append(asset_id)
         import numpy as np
 

@@ -4,6 +4,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from winnow import image_processing as processing
@@ -69,3 +70,33 @@ def test_fallback_margin_crop_unchanged(monkeypatch, tmp_path):
     }]}]}
     assert processing.process_face_mode(image, asset, {"id": "p"}, str(tmp_path), 1, 1) == (78, 78)
     assert saved[0].getpixel((0, 0)) == (240, 10, 20)
+
+
+# The target box is (100, 100)-(160, 160) in the photo, so (30, 30)-(90, 90) in the searched region.
+@pytest.mark.parametrize("boxes,expected", [
+    ([(30, 30, 90, 90), (85, 30, 120, 90)], 0),
+    ([(45, 45, 75, 75)], 0),  # a much tighter box around the same face
+    ([(78, 30, 120, 90)], None),  # target missed, only the neighbour found
+    ([(55, 55, 65, 65)], None),  # target missed, only a small background face found
+    ([], None),
+])
+def test_alignment_never_uses_another_face(monkeypatch, tmp_path, boxes, expected):
+    aligned = []
+    faces = [types.SimpleNamespace(bbox=box, kps=np.full((5, 2), i)) for i, box in enumerate(boxes)]
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", True)
+    monkeypatch.setattr(
+        processing, "align_face", lambda image, kps: aligned.append(kps[0][0]) or Image.new("RGB", (112, 112)),
+    )
+    asset = {"id": "a", "people": [{"id": "p", "faces": [{
+        "boundingBoxX1": 100, "boundingBoxY1": 100, "boundingBoxX2": 160, "boundingBoxY2": 160,
+    }]}]}
+    result = processing.process_face_mode(
+        Image.new("RGB", (300, 300)), asset, {"id": "p"}, str(tmp_path), 1, 1,
+        types.SimpleNamespace(get=lambda _image: faces),
+    )
+    if expected is None:
+        assert result == "no target face"
+        assert aligned == [] and list(tmp_path.iterdir()) == []
+    else:
+        assert result == (112, 112)
+        assert aligned == [expected]
