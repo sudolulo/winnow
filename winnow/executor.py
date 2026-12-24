@@ -416,8 +416,9 @@ def _execute_jobs(jobs: list[dict], outcome: RunOutcome) -> None:
                 progress.remove_task(job_task)
 
 
-# Frigate rebuilds its face model in the background after each change.
-_MODEL_POLL_DELAYS = (1, 2, 4, 8, 15)
+# Frigate rebuilds its face model in the background after each change, re-embedding
+# every library image. About 750 images took over 30 s, so allow two minutes.
+_MODEL_POLL_DELAYS = (1, 2, 4, 8, 15, 30, 30, 30)
 
 
 def _score_crops(crops: dict[str, str]) -> dict[str, tuple[str | None, float]]:
