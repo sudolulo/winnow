@@ -9,7 +9,7 @@ import tempfile
 from contextlib import ExitStack
 from urllib.parse import quote
 
-import requests
+import requests  # noqa: F401 — shared transport seam patched by offline tests.
 from rich import print as rprint
 from rich.markup import escape
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -17,6 +17,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from .config import Config, get_headers
 from .frigate_api import (
     FrigateModelNotReady,
+    FrigateNoFace,
     _get_frigate_url,
     delete_frigate_person_files,
     get_all_frigate_person_files,
@@ -46,20 +47,24 @@ from .outcomes import (
     display_id,
 )
 from .quality import blur_score_from_image
-from .reconcile import enrich_asset_with_face_data, reconcile_frigate_mappings
+from .reconcile import enrich_asset_with_face_data, find_new_files
 from .selection_errors import TargetEnrichmentError, target_failure_status
 from .upload_tracker import (
     REJECT_TRACKER_FILE,
     UPLOAD_TRACKER_FILE,
     begin_batch,
+    checkpoint_batch,
+    clear_superseded_files,
     flush_batch,
     get_lowest_quality_mapped_file,
     get_most_redundant_mapped_file,
+    get_superseded_files,
     get_tracked_frigate_file_count,
     get_tracked_frigate_filenames,
     has_frigate_scores,
     mark_rejected,
     mark_uploaded,
+    record_frigate_file,
     remove_frigate_file,
     remove_frigate_files_batch,
 )
@@ -421,11 +426,12 @@ def _execute_jobs(jobs: list[dict], outcome: RunOutcome) -> None:
 _MODEL_POLL_DELAYS = (1, 2, 4, 8, 15, 30, 30, 30)
 
 
-def _score_crops(crops: dict[str, str]) -> dict[str, tuple[str | None, float]]:
+def _score_crops(crops: dict[str, str]) -> dict[str, tuple[str | None, float] | None]:
     """Recognize every crop before any upload, since each upload discards Frigate's model.
 
     Waits once, for a bounded time, if the model is still being rebuilt. If it
-    never becomes ready the remaining crops stay unscored.
+    never becomes ready the remaining crops stay unscored and are absent from the
+    result. None means Frigate finds no face in that crop.
     """
     scores = {}
     delays = iter(_MODEL_POLL_DELAYS)
@@ -437,31 +443,82 @@ def _score_crops(crops: dict[str, str]) -> dict[str, tuple[str | None, float]]:
             except FrigateModelNotReady:
                 delay = next(delays, None)
                 if delay is None:
-                    logger.warning("Frigate's face model did not become ready; continuing without its scores")
+                    logger.warning("Frigate's face model did not become ready; the remaining photos are not scored")
                     return scores
                 wait_or_stop(delay)
                 continue
+            except FrigateNoFace:
+                scores[fname] = None
+                break
             if result is not None:
                 scores[fname] = result
             break
     return scores
 
 
+_ACCEPTED, _REJECTED, _FAILED = "accepted", "rejected", "failed"
+_REGISTER_ATTEMPTS = 2
+
+
+def _register_crop(
+    frigate_url: str, name: str, fname: str, fpath: str, before: set[str],
+) -> tuple[str, str | None]:
+    """Upload one crop, never sending it twice while the first copy may be in Frigate.
+
+    A timeout, disconnect or 5xx does not say whether Frigate kept the photo, so
+    the person's folder is compared with ``before`` first. It is sent again only
+    when that shows nothing new. A 4xx other than 429 is final.
+
+    Returns (_ACCEPTED, the new file if a listing had to prove it, else None),
+    (_REJECTED, problem) for a verdict on the photo, or (_FAILED, problem).
+    """
+    problem = ""
+    for attempt in range(1, _REGISTER_ATTEMPTS + 1):
+        try:
+            with open(fpath, "rb") as f:
+                resp = request_same_origin("POST",
+                    f"{frigate_url}/api/faces/{quote(name, safe='')}/register", origin=frigate_url,
+                    files={"file": (fname, f, "image/jpeg")},
+                    timeout=30,
+                )
+        except Exception as exc:
+            problem = type(exc).__name__
+        else:
+            status = resp.status_code
+            if status == 200:
+                return _ACCEPTED, None
+            problem = f"HTTP {status}"
+            if 400 <= status < 500 and status != 429:
+                # Only a verdict on the photo itself is permanent. "Face recognition
+                # is not enabled" (400) describes Frigate, so that photo is retried.
+                permanent = status == 422 or (status == 400 and "no face" in resp.text.lower())
+                return (_REJECTED if permanent else _FAILED), problem
+        logger.warning("Upload attempt %s/%s for %s: %s, checking whether Frigate kept it",
+                       attempt, _REGISTER_ATTEMPTS, fname, problem)
+        new = find_new_files(name, before)
+        if new is None or len(new) > 1:
+            return _FAILED, f"{problem}; could not tell whether Frigate kept it, so not sent again"
+        if new:
+            return _ACCEPTED, new[0]
+    return _FAILED, f"{problem} (after {_REGISTER_ATTEMPTS} attempts)"
+
+
 def upload_to_frigate(jobs: list[dict]) -> RunOutcome:
     """Upload processed face crops to Frigate via API with detailed logging.
 
-    After each successful upload, records the Immich asset ID in the
-    upload tracker so it is skipped on future runs.
+    After each accepted upload, records the Immich asset ID in the upload
+    tracker so it is skipped on future runs, maps the new Frigate file to it, and
+    saves both before the next upload. A replaced file is deleted only after that.
 
     The returned outcome records ``uploaded`` immediately after an observed
-    successful registration response, before any fallible local bookkeeping.
+    successful registration (a response, or the new file in the person's folder
+    when the response was lost), before any fallible local bookkeeping.
     That is observed HTTP acceptance, not durable remote ownership. Ordinary
     exceptions never discard earlier acceptances; KeyboardInterrupt/SystemExit
-    propagate. Remote dispatch, retry and replacement order are unchanged.
-    After a cooperative stop no further request (retry, recognition, delete,
-    register or reconciliation read) starts; an observed response's local
-    bookkeeping and the tracker flush still complete, then ``RunCancelled``
-    propagates carrying the partial outcome.
+    propagate. After a cooperative stop no further request (retry, recognition,
+    delete or register) starts, except one listing to map an upload that was
+    already sent; its local bookkeeping and the tracker flush still complete,
+    then ``RunCancelled`` propagates carrying the partial outcome.
     """
     outcome = RunOutcome()
     if not jobs:
@@ -527,12 +584,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
     rprint(f"  People: [bold]{len(jobs)}[/bold], Total images: [bold]{total_files}[/bold]")
 
     uploaded, failed = 0, 0
-    max_retries = 2
-    recognition_threshold = get_face_settings()[1]
-
-    # Fetch all Frigate training files once — avoids one GET /api/faces per person.
-    # Falls back to per-person calls inside the loop if this fetch fails.
-    all_frigate_files = get_all_frigate_person_files()
+    unknown_score = get_face_settings()[1]
 
     with ExitStack() as staging, Progress(
         SpinnerColumn(),
@@ -579,7 +631,6 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
             person_uploaded = 0
             person_failed = 0
 
-            # Snapshot live Frigate files for post-upload reconciliation diff only.
             # effective_count is sourced from the tracker (mapped files) so that
             # manually-added Frigate files don't consume winnow's managed quota.
             # Replacement targets also come exclusively from the tracker, so manually
@@ -593,51 +644,49 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
             # diversity against the full training set (tracked + manual) rather than
             # relying solely on the Frigate score as a proxy signal.
             try:
-                _snapshot = (
-                    listed_person_files(all_frigate_files, name) if all_frigate_files is not None
-                    else get_frigate_person_files(name)
-                )
-                if _snapshot is None:
-                    # Frigate GET is down. The tracker only knows files winnow mapped
-                    # previously — it is blind to manually-added Frigate files. Using
-                    # the tracker as the baseline would make those unmapped files look
-                    # like new uploads in reconcile, triggering the >target guard and
-                    # silently dropping all mappings. Skip reconciliation entirely when
-                    # we can't get a reliable live snapshot.
-                    logger.warning(
-                        "%s: Frigate API unreachable at upload start"
-                        " — file mapping will be skipped for this batch", name
-                    )
-                    known_frigate_files_at_start: set[str] = set()
-                    _skip_reconcile = True
-                else:
-                    known_frigate_files_at_start: set[str] = set(_snapshot)
-                    _skip_reconcile = False
-                    # Remove tracker mappings for files that no longer exist in Frigate
-                    # (manually deleted, or cleaned up outside winnow). This corrects the
-                    # effective_count so those slots are available for new uploads.
-                    stale = get_tracked_frigate_filenames(name) - known_frigate_files_at_start
-                    if stale:
-                        remove_frigate_files_batch(name, list(stale))
-                        progress.console.print(
-                            f"  [dim]{name}: cleared {len(stale)} stale mapping(s)"
-                            " (file(s) no longer in Frigate)[/dim]"
+                # Listed for each person: people uploaded earlier in this run count too.
+                listing = get_all_frigate_person_files()
+                if listing is None:
+                    # Without a listing winnow cannot tell whose faces are enrolled, nor
+                    # map an upload, which would then stay outside the cap.
+                    progress.console.print(f"  [yellow]⏭  {name}: Frigate's faces could not be listed[/yellow]")
+                    for fname in person_files:
+                        outcome.record(
+                            person_id, asset_map.get(fname), RETRYABLE_FAILURE, "frigate_unavailable", name=name,
                         )
+                    progress.advance(upload_task, len(person_files))
+                    continue
+                # Remove tracker mappings for files that no longer exist in Frigate
+                # (manually deleted, or cleaned up outside winnow). This corrects the
+                # effective_count so those slots are available for new uploads.
+                stale = get_tracked_frigate_filenames(name) - set(listed_person_files(listing, name))
+                if stale:
+                    remove_frigate_files_batch(name, list(stale))
+                    progress.console.print(
+                        f"  [dim]{name}: cleared {len(stale)} stale mapping(s)"
+                        " (file(s) no longer in Frigate)[/dim]"
+                    )
                 effective_count = get_tracked_frigate_file_count(name)
                 quality_replacement = job.get("config", {}).get("quality_replacement", False)
                 if Config.ENABLE_FRIGATE_SCORES and effective_count == 0:
                     progress.console.print(
                         f"  [dim]{name}: first run — Frigate diversity scoring will apply from the next run[/dim]"
                     )
-                # Snapshot whether Frigate has a model before the upload loop starts.
-                # effective_count is incremented inside the loop on each successful upload,
-                # so using the live value would incorrectly trigger recognize_face calls
-                # mid-batch on the first run (after the first upload sets it to 1).
-                has_frigate_model = effective_count > 0
-                actually_uploaded: list[tuple[str, str | None]] = []
-                failed_deletes: set[str] = set()
-                min_quality_score_for_slot: float | None = None
                 person_has_fscores: bool = has_frigate_scores(name)
+                may_upload = effective_count < Config.MAX_AUTO_IMAGES or quality_replacement
+                # Whose photo is this? Asked whenever Frigate knows any face at all,
+                # including ones added by hand, and before anything is uploaded.
+                check_identity = Config.ENABLE_FRIGATE_SCORES and may_upload and any(listing.values())
+                # Whether the same answer also drives novelty and replacement: only once
+                # winnow has its own images there, and at the cap only against stored scores.
+                scores_drive_selection = effective_count > 0 and (
+                    effective_count < Config.MAX_AUTO_IMAGES or person_has_fscores
+                )
+                # Files added by this batch are not compared with or replaced by its later photos.
+                batch_files: set[str] = set()
+                # Set when a replacement could not be completed, so that repeating it
+                # cannot take the person further over the cap.
+                replacements_paused = False
             except Exception:
                 # Earlier people's accepted uploads stay recorded; this person
                 # is not attempted (no remote mutation has happened for it yet).
@@ -686,22 +735,57 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                         outcome.record(person_id, asset_map.get(fname), FAILURE, "staging_failed", name=name)
                         progress.advance(upload_task)
 
-                recognized: dict[str, tuple[str | None, float]] = {}
-                if (
-                    Config.ENABLE_FRIGATE_SCORES and has_frigate_model
-                    and (effective_count < Config.MAX_AUTO_IMAGES or person_has_fscores)
-                ):
-                    recognized = _score_crops(crops)
+                recognized = _score_crops(crops) if check_identity else {}
+
+                # Finish replacements whose delete failed or was interrupted. After
+                # scoring, because deleting discards Frigate's model.
+                try:
+                    superseded = get_superseded_files(name)[:max(0, effective_count - Config.MAX_AUTO_IMAGES)]
+                    if superseded:
+                        if delete_frigate_person_files(name, superseded):
+                            remove_frigate_files_batch(name, superseded)
+                            effective_count -= len(superseded)
+                        else:
+                            replacements_paused = True
+                            outcome.person_error(person_id, "delete_failed", name=name)
+                    if not replacements_paused:
+                        clear_superseded_files(name)
+                except Exception:
+                    logger.error("Could not finish an earlier replacement for %s", name)
+                    replacements_paused = True
+                    outcome.person_error(person_id, "bookkeeping_failed", name=name)
 
                 for fname, fpath in crops.items():
                     check_stop()  # inside the batch: the finally below still flushes
-                    # A confident match to someone else means the photo or its Immich
-                    # tag is probably wrong. Not a rejection: a later run may accept it.
-                    match_name, match_score = recognized.get(fname, (None, 0.0))
+                    asset_id = asset_map.get(fname)
+                    if check_identity and fname not in recognized:
+                        progress.console.print(
+                            f"    [yellow]⏭  {fname}: Frigate gave no answer about who this is,"
+                            f" will try again next run[/yellow]"
+                        )
+                        outcome.record(person_id, asset_id, RETRYABLE_FAILURE, "identity_unverified")
+                        progress.advance(upload_task)
+                        continue
+                    if check_identity and recognized[fname] is None:
+                        # The same verdict registering it would get.
+                        progress.console.print(f"    [red]✗ {fname}: Frigate finds no face in it[/red]")
+                        failed += 1
+                        person_failed += 1
+                        outcome.record(person_id, asset_id, PERMANENT_REJECTION, "frigate_rejected")
+                        try:
+                            mark_rejected(asset_id, person_name=name, **identity)
+                        except Exception:
+                            outcome.record(person_id, asset_id, FAILURE, "bookkeeping_failed")
+                        progress.advance(upload_task)
+                        continue
+
+                    # A match to someone else means the photo or its Immich tag is
+                    # probably wrong. Not a rejection: a later run may accept it.
+                    match_name, match_score = recognized.get(fname) or (None, 0.0)
                     same_person = is_same_person(match_name, name)
                     if (
                         match_name and not same_person and match_name != "unknown"
-                        and match_score >= recognition_threshold
+                        and match_score >= unknown_score
                     ):
                         progress.console.print(
                             f"    [yellow]⏭  {fname}: Frigate recognizes {escape(match_name)}"
@@ -712,37 +796,23 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                         progress.advance(upload_task)
                         continue
 
-                    # If a previous replacement delete succeeded but that upload failed,
-                    # require the next candidate to beat the deleted file's score so the
-                    # freed slot isn't filled with something worse than what we removed.
-                    if min_quality_score_for_slot is not None:
-                        file_score = score_map.get(fname)
-                        if file_score is not None and file_score < min_quality_score_for_slot:
-                            progress.console.print(
-                                f"    [dim]⏭  {fname}: score {file_score:.3f} < freed slot floor"
-                                f" {min_quality_score_for_slot:.3f}, skipping[/dim]"
-                            )
-                            outcome.record(person_id, asset_map.get(fname), SKIPPED, "below_freed_slot_floor")
-                            progress.advance(upload_task)
-                            continue
-
                     at_cap = effective_count >= Config.MAX_AUTO_IMAGES
 
                     # Measured before this batch, so it does not reflect crops added
                     # since; the diversity selection already spreads those. A match to
                     # anyone else (or "unknown") never drives a skip or replacement.
-                    pre_fscore = match_score if same_person else None
+                    pre_fscore = match_score if same_person and scores_drive_selection else None
 
                     # Below-cap novelty gate: skip candidates already covered by the Frigate model,
                     # including conditions learned from manually-added images winnow can't track.
-                    # pre_fscore is None when effective_count == 0 (no Frigate model yet),
-                    # so this block never fires on the first run without an extra guard.
+                    # pre_fscore is None until winnow has mapped images for this person, so
+                    # this block never fires on the first run.
                     if not at_cap and pre_fscore is not None:
                         _ceiling = Config.FRIGATE_SCORE_CEILING
                         if _ceiling is None:
                             # Dynamic default: bar = most-redundant tracked file's Frigate score.
                             # Falls back to uploading freely when no tracked scores exist yet.
-                            _bar = get_most_redundant_mapped_file(name)
+                            _bar = get_most_redundant_mapped_file(name, exclude=batch_files)
                             _skip = _bar is not None and pre_fscore > _bar[2]
                             _bar_str = f"most redundant tracked {_bar[2]:.2f}" if _bar else ""
                         elif _ceiling == 0.0:
@@ -760,10 +830,18 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                             progress.advance(upload_task)
                             continue
 
+                    target_frigate_file = None
                     if at_cap:
                         if not quality_replacement:
                             progress.console.print(f"    [dim]⏭  {fname}: at cap, quality replacement disabled[/dim]")
                             outcome.record(person_id, asset_map.get(fname), SKIPPED, "at_cap")
+                            progress.advance(upload_task)
+                            continue
+                        if replacements_paused:
+                            progress.console.print(
+                                f"    [dim]⏭  {fname}: an earlier replacement is unfinished, skipping[/dim]"
+                            )
+                            outcome.record(person_id, asset_map.get(fname), SKIPPED, "replacement_paused")
                             progress.advance(upload_task)
                             continue
 
@@ -787,7 +865,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                             progress.advance(upload_task)
                             continue
 
-                        target = get_target(name, exclude=failed_deletes)
+                        target = get_target(name, exclude=batch_files)
                         not_better = target is None or not is_better_than(candidate_score, target[2])
                         if not_better:
                             target_str = f"{target[2]:.3f}" if target is not None else "N/A"
@@ -806,162 +884,98 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                             f"    🔄 {fname}: {score_label} {candidate_score:.3f} {cmp_op} {target_score:.3f},"
                             f" replacing {target_frigate_file}{better_note}"
                         )
-                        if delete_frigate_person_files(name, [target_frigate_file]):
-                            remove_frigate_file(name, target_frigate_file)
-                            person_has_fscores = has_frigate_scores(name)
-                            effective_count -= 1
-                            min_quality_score_for_slot = None if using_fscore else target_score
+
+                    # Listed right before sending, so that a face someone adds during
+                    # scoring is never mistaken for this upload.
+                    before = get_frigate_person_files(name)
+                    if before is None:
+                        failed += 1
+                        person_failed += 1
+                        progress.console.print(f"    [red]✗ {fname}: Frigate's faces could not be listed[/red]")
+                        outcome.record(person_id, asset_id, RETRYABLE_FAILURE, "frigate_unavailable")
+                        progress.advance(upload_task)
+                        continue
+                    before = set(before)
+                    verdict, detail = _register_crop(frigate_url, name, fname, fpath, before)
+                    if verdict != _ACCEPTED:
+                        failed += 1
+                        person_failed += 1
+                        progress.console.print(f"    [red]✗ {fname}: {detail}[/red]")
+                        if verdict == _REJECTED:
+                            outcome.record(person_id, asset_id, PERMANENT_REJECTION, "frigate_rejected")
+                            try:
+                                mark_rejected(asset_id, person_name=name, **identity)
+                            except Exception:
+                                outcome.record(person_id, asset_id, FAILURE, "bookkeeping_failed")
                         else:
-                            logger.warning(
-                                "Failed to delete %s for %s, skipping replacement",
-                                target_frigate_file, name,
-                            )
-                            failed_deletes.add(target_frigate_file)
-                            outcome.record(person_id, asset_map.get(fname), FAILURE, "delete_failed")
-                            progress.advance(upload_task)
-                            continue
+                            outcome.record(person_id, asset_id, RETRYABLE_FAILURE, "upload_failed")
+                        progress.advance(upload_task)
+                        continue
 
-                    rejection_observed = False
-                    for attempt in range(1, max_retries + 1):
+                    # Accepted: record before any fallible local bookkeeping.
+                    outcome.record(person_id, asset_id, UPLOADED, "http_accepted", name=name)
+                    uploaded += 1
+                    person_uploaded += 1
+                    effective_count += 1
+                    try:
+                        mark_uploaded(
+                            asset_id,
+                            person_name=name,
+                            score=score_map.get(fname),
+                            crop_dims=dims_map.get(fname),
+                            frigate_score=pre_fscore,
+                            **identity,
+                        )
+                        checkpoint_batch(UPLOAD_TRACKER_FILE)
+                    except Exception as tracker_exc:
+                        # Never sent again now: it is in Frigate. The file is still mapped
+                        # below, so it counts toward the cap even if it is selected again.
+                        logger.error("Tracker write failed for %s after its upload succeeded: %s", fname, tracker_exc)
+                        outcome.record(person_id, asset_id, FAILURE, "bookkeeping_failed")
+                    if pre_fscore is not None:
+                        person_has_fscores = True
+
+                    # Map the new file now, so an interruption cannot leave it unknown.
+                    mapped = False
+                    new_files = [detail] if detail else find_new_files(name, before)
+                    if new_files is not None and len(new_files) == 1:
+                        batch_files.add(new_files[0])
                         try:
-                            with open(fpath, "rb") as f:
-                                resp = request_same_origin("POST",
-                                    f"{frigate_url}/api/faces/{encoded_name}/register", origin=frigate_url,
-                                    files={"file": (fname, f, "image/jpeg")},
-                                    timeout=30,
-                                )
-                            if resp.status_code == 200:
-                                # Observed acceptance: record before any fallible local bookkeeping.
-                                accepted_id = asset_map.get(fname)
-                                if accepted_id is not None:
-                                    outcome.record(person_id, accepted_id, UPLOADED, "http_accepted", name=name)
-                                uploaded += 1
-                                person_uploaded += 1
-                                effective_count += 1
-                                min_quality_score_for_slot = None  # for/else rollback mirrors this pair
-                                asset_id = asset_map.get(fname)
-                                if asset_id:
-                                    try:
-                                        mark_uploaded(
-                                            asset_id,
-                                            person_name=name,
-                                            score=score_map.get(fname),
-                                            crop_dims=dims_map.get(fname),
-                                            frigate_score=pre_fscore,
-                                            **identity,
-                                        )
-                                    except Exception as tracker_exc:
-                                        # Upload to Frigate succeeded — don't retry on tracker
-                                        # failure or we'd upload a duplicate to Frigate.
-                                        logger.error(
-                                            "Tracker write failed for %s — upload succeeded"
-                                            " but asset may be re-selected next run: %s",
-                                            fname, tracker_exc,
-                                        )
-                                        outcome.record(person_id, asset_id, FAILURE, "bookkeeping_failed")
-                                    else:
-                                        if pre_fscore is not None:
-                                            person_has_fscores = True
-                                    # Always record for reconcile so the Frigate filename→asset_id
-                                    # mapping is created even when the tracker write fails.
-                                    # Trade-off: if mark_uploaded failed, asset_id is absent from
-                                    # asset_ids and scores. Consequences: (1) re-selected next run
-                                    # → Frigate duplicate; (2) excluded from quality-replacement
-                                    # candidates (_pick_mapped_file requires a scores entry);
-                                    # (3) counted toward MAX_AUTO_IMAGES cap (via frigate_files).
-                                    # The alternative — not appending — leaves the file permanently
-                                    # unmapped (reconcile never creates the frigate_files entry),
-                                    # making (2) and (3) permanent. Frigate duplicate is lesser.
-                                    actually_uploaded.append((fname, asset_id))
-
-                                break
-                            else:
-                                if attempt < max_retries:
-                                    logger.warning(
-                                        f"Upload attempt {attempt}/{max_retries} for {fname}:"
-                                        f" HTTP {resp.status_code}, retrying..."
-                                    )
-                                    continue
-                                failed += 1
-                                person_failed += 1
-                                progress.console.print(
-                                    f"    [red]✗ {fname}: HTTP {resp.status_code} (after {max_retries} attempts)[/red]"
-                                )
-                                full_body = resp.text
-                                # Only a verdict on the photo itself is permanent. "Face recognition is
-                                # not enabled" (400) and "Could not process request. Try restarting
-                                # Frigate" (500) describe Frigate, so those photos are retried.
-                                _is_permanent = (
-                                    (resp.status_code == 400 and "no face" in full_body.lower())
-                                    or resp.status_code == 422
-                                )
-                                if _is_permanent:
-                                    outcome.record(
-                                        person_id, asset_map.get(fname), PERMANENT_REJECTION, "frigate_rejected",
-                                    )
-                                    asset_id = asset_map.get(fname)
-                                    if asset_id:
-                                        # A failure here reaches the legacy handler below
-                                        # unchanged; the flag keeps the observed rejection
-                                        # and reports the local error separately.
-                                        rejection_observed = True
-                                        mark_rejected(asset_id, person_name=name, **identity)
-                                else:
-                                    outcome.record(person_id, asset_map.get(fname), RETRYABLE_FAILURE, "upload_failed")
-                        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
-                            if attempt < max_retries:
-                                logger.warning(
-                                    f"Upload attempt {attempt}/{max_retries} for {fname}:"
-                                    f" {type(exc).__name__}, retrying..."
-                                )
-                                continue
-                            failed += 1
-                            person_failed += 1
-                            label = (
-                                "Connection refused"
-                                if isinstance(exc, requests.exceptions.ConnectionError)
-                                else "Request timed out (30s)"
-                            )
-                            progress.console.print(
-                                f"    [red]✗ {fname}: {label} (after {max_retries} attempts)[/red]"
-                            )
-                            outcome.record(person_id, asset_map.get(fname), RETRYABLE_FAILURE, "upload_failed")
-                        except Exception as e:
-                            if attempt < max_retries:
-                                logger.warning(
-                                    f"Upload attempt {attempt}/{max_retries} for {fname}:"
-                                    f" {type(e).__name__}, retrying..."
-                                )
-                                continue
-                            failed += 1
-                            person_failed += 1
-                            progress.console.print(
-                                f"    [red]✗ {fname}: {type(e).__name__} (after {max_retries} attempts)[/red]"
-                            )
-                            if rejection_observed:
-                                outcome.record(person_id, asset_map.get(fname), FAILURE, "bookkeeping_failed")
-                            else:
-                                outcome.record(
-                                    person_id, asset_map.get(fname), RETRYABLE_FAILURE, "upload_failed",
-                                )
+                            record_frigate_file(name, new_files[0], asset_id, supersedes=target_frigate_file)
+                            checkpoint_batch(UPLOAD_TRACKER_FILE)
+                            mapped = True
+                        except Exception as tracker_exc:
+                            logger.error("Could not save the Frigate file of %s: %s", fname, tracker_exc)
+                            outcome.record(person_id, asset_id, FAILURE, "bookkeeping_failed")
                     else:
-                        # All retries exhausted without a successful upload.
-                        # Restore the slot freed by the preceding delete so the next
-                        # candidate still sees at_cap=True and must beat the replacement gate.
-                        # Also clear the quality floor — the deleted file's score no longer
-                        # represents any live Frigate file, and leaving it blocks the next
-                        # candidate from filling the restored slot.
-                        if at_cap:
-                            effective_count += 1
-                            min_quality_score_for_slot = None
+                        logger.warning(
+                            "%s: %s new Frigate files after uploading %s, expected 1; it stays unmapped,"
+                            " so winnow will not count, replace or delete it",
+                            name, "unknown number of" if new_files is None else len(new_files), fname,
+                        )
+
+                    if target_frigate_file is not None:
+                        # Only now that the new image is safely in place. Until the delete
+                        # is confirmed the old file stays mapped and the person is one over.
+                        replacements_paused = True
+                        if not mapped:
+                            logger.warning("%s: keeping %s, its replacement is not confirmed",
+                                           name, target_frigate_file)
+                        elif not delete_frigate_person_files(name, [target_frigate_file]):
+                            logger.warning("%s: could not delete replaced file %s, will try again next run",
+                                           name, target_frigate_file)
+                            outcome.record(person_id, asset_id, FAILURE, "delete_failed")
+                        else:
+                            effective_count -= 1
+                            try:
+                                remove_frigate_file(name, target_frigate_file)
+                                checkpoint_batch(UPLOAD_TRACKER_FILE)
+                                replacements_paused = False
+                            except Exception as tracker_exc:
+                                logger.error("Could not unmap deleted file %s: %s", target_frigate_file, tracker_exc)
+                                outcome.record(person_id, asset_id, FAILURE, "bookkeeping_failed")
 
                     progress.advance(upload_task)
-
-                if min_quality_score_for_slot is not None:
-                    logger.warning(
-                        f"{name}: freed replacement slot (floor {min_quality_score_for_slot:.3f})"
-                        " was not filled this run — will be available next run"
-                    )
 
             finally:
                 try:
@@ -983,16 +997,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
                     )
                     outcome.person_error(person_id, "bookkeeping_failed", name=name)
 
-            # Batch-map Frigate filenames to asset IDs now that all uploads are done.
-            # After a stop the reconciliation reads are not started (the uploads
-            # stay unmapped, as after any interrupted run).
             check_stop()
-            if actually_uploaded and not _skip_reconcile:
-                try:
-                    reconcile_frigate_mappings(name, known_frigate_files_at_start, actually_uploaded)
-                except Exception:
-                    logger.error("Frigate mapping reconciliation failed for %s", name)
-                    outcome.person_error(person_id, "reconcile_failed", name=name)
 
             # Per-person summary
             if person_failed == 0:

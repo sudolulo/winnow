@@ -397,7 +397,7 @@ def test_dirty_recovery_refuses_concurrent_commit(isolated_cache, monkeypatch):
 
 @pytest.mark.parametrize("field,value", [
     ("scores", {"a": True}), ("frigate_scores", {"a": float("nan")}),
-    ("crop_dims", {"a": [1]}),
+    ("crop_dims", {"a": [1]}), ("superseded", "old.webp"),
 ])
 def test_invalid_nested_values_preserve_bytes(isolated_cache, field, value):
     from winnow import upload_tracker as ut

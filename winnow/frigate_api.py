@@ -11,11 +11,13 @@ from .http import request_same_origin
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RECOGNITION_THRESHOLD = 0.9  # Frigate's own default
-
 
 class FrigateModelNotReady(Exception):
     """Frigate has no face model yet; it rebuilds one after every added or deleted face."""
+
+
+class FrigateNoFace(Exception):
+    """Frigate finds no face in the photo; registering it would be refused for the same reason."""
 
 
 def _get_frigate_url() -> str:
@@ -42,25 +44,27 @@ def get_frigate_version() -> str | None:
 
 
 def get_face_settings() -> tuple[bool | None, float]:
-    """Return (face recognition enabled, recognition threshold) from Frigate's config.
+    """Return (face recognition enabled, unknown_score) from Frigate's config.
 
-    Enabled is None when it cannot be read. The full config can hold sensitive
+    Frigate names a match only above unknown_score, below which it answers
+    "unknown". Enabled is None and the score 0.0 when they cannot be read, so
+    that every match Frigate names counts. The full config can hold sensitive
     settings, so only these two values are used and nothing is logged from it.
     """
     frigate_url = _get_frigate_url()
     if not frigate_url:
-        return None, DEFAULT_RECOGNITION_THRESHOLD
+        return None, 0.0
     try:
         resp = request_same_origin("GET", f"{frigate_url}/api/config", origin=frigate_url, timeout=10)
         face = resp.json()["face_recognition"] if resp.ok else {}
-        enabled, threshold = face.get("enabled"), face.get("recognition_threshold")
+        enabled, threshold = face.get("enabled"), face.get("unknown_score")
     except Exception as e:
         logger.debug("Could not read Frigate face settings: %s", type(e).__name__)
-        return None, DEFAULT_RECOGNITION_THRESHOLD
+        return None, 0.0
     valid = isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and 0 < threshold <= 1
     return (
         enabled if isinstance(enabled, bool) else None,
-        float(threshold) if valid else DEFAULT_RECOGNITION_THRESHOLD,
+        float(threshold) if valid else 0.0,
     )
 
 
@@ -156,9 +160,9 @@ def recognize_face(file_path: str, *, filename: str | None = None) -> tuple[str 
     the sigmoid-mapped cosine similarity (0-1) against that person's mean
     embedding.
 
-    Returns None if FRIGATE_URL is unset, the API is unreachable, no face is
-    detected, or face recognition is not enabled in Frigate. Raises
-    FrigateModelNotReady while Frigate has no face model to compare against;
+    Returns None if FRIGATE_URL is unset, the API is unreachable, or face
+    recognition is not enabled in Frigate. Raises FrigateNoFace if Frigate finds
+    no face in the photo, and FrigateModelNotReady while Frigate has no face model to compare against;
     each call also advances Frigate's rebuild, so callers can retry.
 
     LIMITATION — mean embedding comparison: the score reflects similarity to
@@ -184,6 +188,8 @@ def recognize_face(file_path: str, *, filename: str | None = None) -> tuple[str 
         data = resp.json()
         if isinstance(data, dict) and data.get("message") == "No face was recognized.":
             raise FrigateModelNotReady
+        if isinstance(data, dict) and data.get("message") == "No face was detected.":
+            raise FrigateNoFace
         if not resp.ok:
             return None
         if isinstance(data, dict) and data.get("success") and "score" in data:
@@ -198,7 +204,7 @@ def recognize_face(file_path: str, *, filename: str | None = None) -> tuple[str 
             ):
                 return (name, round(float(score), 4))
         return None
-    except FrigateModelNotReady:
+    except (FrigateModelNotReady, FrigateNoFace):
         raise
     except Exception as e:
         logger.debug("Frigate recognize failed for %s: %s", file_path, type(e).__name__)
