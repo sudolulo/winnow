@@ -10,7 +10,10 @@ from winnow import executor
 
 @pytest.fixture(autouse=True)
 def immich_url(monkeypatch):
+    # Pin both remote endpoints so upload tests do not depend on the shell or .env;
+    # _get_frigate_url reads os.environ directly, bypassing the Config singleton.
     monkeypatch.setattr(executor.Config, "IMMICH_URL", "http://immich.test")
+    monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
 
 
 @pytest.mark.parametrize("name", ["", "..", "a/../outside", "/tmp"])

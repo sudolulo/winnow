@@ -34,9 +34,13 @@ jobs:
         run: uv lock --check
 
       - name: Install OpenCV runtime libraries
+        # GitHub's ubuntu-latest runs as a non-root user; Gitea runners may be root.
+        # Prefix apt with sudo only when not already root so both work.
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libgl1 libglib2.0-0 >/dev/null
+          SUDO=""
+          [ "$(id -u)" = 0 ] || SUDO=sudo
+          $SUDO apt-get update -qq
+          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libgl1 libglib2.0-0 >/dev/null
 
       - name: Install dependencies
         run: uv sync --frozen --extra cpu

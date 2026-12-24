@@ -596,7 +596,8 @@ def dry_run_env(tmp_path, monkeypatch):
     for env, path in (("DATA_DIR", data), ("OUTPUT_DIR", output), ("INSIGHTFACE_HOME", models)):
         monkeypatch.setenv(env, str(path))
     for key, value in (("DRY_RUN", "true"), ("RESET_PERSON", "*"), ("MERGE_DUPLICATE_PEOPLE", "true"),
-                       ("MIN_FACE_COUNT", "0"), ("AUTO_MODE", "true"), ("ENABLE_CACHE", "true")):
+                       ("MIN_FACE_COUNT", "0"), ("AUTO_MODE", "true"), ("ENABLE_CACHE", "true"),
+                       ("IMMICH_URL", "http://immich.test"), ("API_KEY", "test-key")):
         monkeypatch.setenv(key, value)
     for key in ("STRATEGY", "LIMIT", "TRACE_CROP_SIZE", "ONLY_PEOPLE", "SKIP_PEOPLE"):
         monkeypatch.delenv(key, raising=False)

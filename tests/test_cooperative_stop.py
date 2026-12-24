@@ -134,6 +134,18 @@ def test_frigate_adapters_propagate_cancellation(stopped, monkeypatch, tmp_path)
             call()
 
 
+@pytest.fixture(autouse=True)
+def isolated_immich_endpoint(monkeypatch):
+    """immich_api reads the Config singleton, which loads lazily from os.environ;
+    pin an endpoint so pagination/face tests never depend on the developer shell."""
+    from winnow.config import _Config
+
+    monkeypatch.setenv("IMMICH_URL", "http://immich.test")
+    _Config.reset()
+    yield
+    _Config.reset()
+
+
 def test_immich_pagination_stops_before_next_page(monkeypatch):
     from winnow import immich_api
 
