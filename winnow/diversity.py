@@ -386,6 +386,7 @@ def _select_by_embedding(
     processed = 0
 
     seen_ids = set()
+    rejected_ids = set()
 
     def process_batch(batch):
         # Keep all Future and image references local to this call so they are
@@ -445,6 +446,7 @@ def _select_by_embedding(
                     )
                     if not quality.passed:
                         quality_filtered += 1
+                        rejected_ids.add(asset["id"])
                         logger.debug("Quality filtered %s: %s", asset["id"], quality.reason)
                         continue
 
@@ -501,8 +503,8 @@ def _select_by_embedding(
 
     if not embeddings:
         logger.warning("No valid embeddings found. Falling back to time spread.")
-        failed_ids = {error.asset_id for error in crop_failures}
-        remaining = [asset for asset in assets if asset["id"] not in failed_ids]
+        excluded_ids = rejected_ids | {error.asset_id for error in crop_failures}
+        remaining = [asset for asset in assets if asset["id"] not in excluded_ids]
         if not remaining and crop_failures:
             raise SelectionReadError(list(crop_failures))
         return _select_time_spread(remaining, limit)

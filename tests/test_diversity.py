@@ -287,6 +287,25 @@ def test_time_spread_includes_first_and_last():
     assert ids[-1] == 99
 
 
+# ── fallback when nothing could be embedded ────────────────────────────────────
+
+def test_fallback_never_returns_photos_that_failed_the_quality_checks(monkeypatch):
+    from types import SimpleNamespace
+
+    from winnow import diversity
+
+    verdicts = iter([False, True, False])
+    monkeypatch.setattr(diversity, "assess_quality", lambda *a, **k: SimpleNamespace(
+        passed=next(verdicts), reason="blurry", blur_score=1.0,
+    ))
+    monkeypatch.setattr(diversity, "get_embedding", lambda *a, **k: None)
+    assets = [_asset_with_face(asset_id) for asset_id in ("blurry1", "good", "blurry2")]
+    selected = diversity._select_by_embedding(
+        assets, 2, person_id="p1", fetch_fn=lambda _id: Image.new("RGB", (100, 100)),
+    )
+    assert [asset["id"] for asset in selected] == ["good"]
+
+
 # ── _cluster_aware_selection ───────────────────────────────────────────────────
 
 def test_cluster_selection_returns_exact_limit(monkeypatch):
