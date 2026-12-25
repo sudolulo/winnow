@@ -8,10 +8,9 @@ onnxruntime-gpu that needs libcudart.so.13 on a CUDA 12 image) stops the build
 instead of shipping an image that silently falls back to time-spread selection.
 Each accelerated variant must have its execution provider compiled in: the CPU
 onnxruntime that insightface depends on shares files with the accelerated builds
-and can silently replace them. For the gpu variant the CUDA 12 user-space
-libraries it links against must load through the dynamic linker (registered by
-register-nvidia-libs.sh). The driver's libcuda is not needed, so no GPU, model or
-network is required.
+and can silently replace them. For the gpu and rocm variants the CUDA 12 or ROCm 6
+user-space libraries the provider links against must load through the dynamic
+linker. No GPU, model or network is required.
 """
 
 import ctypes
@@ -22,7 +21,13 @@ REQUIRED_PROVIDER = {
     "rocm": "ROCMExecutionProvider",
     "intel": "OpenVINOExecutionProvider",
 }
-REQUIRED_LIBRARIES = {"gpu": ["libcudart.so.12", "libcudnn.so.9", "libcufft.so.11", "libcurand.so.10"]}
+REQUIRED_LIBRARIES = {
+    "gpu": ["libcudart.so.12", "libcudnn.so.9", "libcufft.so.11", "libcurand.so.10"],
+    "rocm": [
+        "libamdhip64.so.6", "libhipblas.so.2", "libhipfft.so.0", "libMIOpen.so.1",
+        "librocm_smi64.so.7", "libroctracer64.so.4",
+    ],
+}
 
 
 def main(argv):
