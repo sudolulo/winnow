@@ -44,13 +44,16 @@ def test_embedding_uses_only_a_face_overlapping_the_target_box(monkeypatch, boxe
 @pytest.fixture
 def loader(monkeypatch):
     """Fake InsightFace whose model loads are recorded and fail while ``error`` is set."""
-    state = types.SimpleNamespace(error=None, prepare_error=None, loads=[], now=1000.0, providers=[])
+    state = types.SimpleNamespace(error=None, prepare_error=None, loads=[], now=1000.0, providers=[], active=None)
 
     class FaceAnalysis:
         def __init__(self, **kwargs):
             if state.error:
                 state.loads.append(None)
                 raise state.error
+            state.requested = kwargs["providers"]
+            session = types.SimpleNamespace(get_providers=lambda used=state.requested: state.active or used)
+            self.models = {"recognition": types.SimpleNamespace(session=session)}
 
         def prepare(self, ctx_id, det_size):
             state.loads.append(ctx_id)
@@ -105,7 +108,47 @@ def test_missing_package_is_not_retried(loader, monkeypatch):
     assert loader.loads == []
 
 
-def test_rocm_provider_selects_the_gpu(loader):
+def test_rocm_provider_selects_the_gpu(loader, caplog, monkeypatch):
+    monkeypatch.setattr(embeddings, "_amd_gpu_available", lambda: True)
+    loader.providers = ["MIGraphXExecutionProvider", "ROCMExecutionProvider"]
+    with caplog.at_level("INFO"):
+        assert embeddings.load_embedding_model()
+    assert loader.loads == [0]
+    assert loader.requested == ["ROCMExecutionProvider", "CPUExecutionProvider"]
+    assert "ready on GPU" in caplog.text
+
+
+@pytest.mark.parametrize("gpu,force_cpu", [(False, "false"), (True, "true")])
+def test_rocm_is_not_requested_without_a_gpu_or_with_force_cpu(loader, monkeypatch, gpu, force_cpu):
+    monkeypatch.setattr(embeddings, "_amd_gpu_available", lambda: gpu)
+    monkeypatch.setenv("FORCE_CPU", force_cpu)
     loader.providers = ["ROCMExecutionProvider"]
     assert embeddings.load_embedding_model()
-    assert loader.loads == [0]
+    assert loader.loads == [-1]
+    assert loader.requested == ["CPUExecutionProvider"]
+
+
+def test_gpu_failure_during_inference_switches_to_the_cpu(loader, monkeypatch):
+    loader.providers = ["CUDAExecutionProvider"]
+    assert embeddings.load_embedding_model()
+    out_of_memory = type("Fail", (Exception,), {"__module__": "onnxruntime.capi.onnxruntime_pybind11_state"})
+
+    def get(self, _image):
+        if self.models["recognition"].session.get_providers() != ["CPUExecutionProvider"]:
+            raise out_of_memory("Failed to allocate memory")
+        return [types.SimpleNamespace(bbox=[0, 0, 8, 8], embedding="found")]
+
+    monkeypatch.setattr(sys.modules["insightface.app"].FaceAnalysis, "get", get)
+    image = Image.new("RGB", (8, 8))
+    assert embeddings.get_face_embedding(image) == "found"
+    assert embeddings.get_face_embedding(image) == "found"
+    assert loader.loads == [0, -1]  # switched once, not per photo
+
+
+def test_silent_fallback_to_the_cpu_is_reported(loader, caplog):
+    loader.providers = ["CUDAExecutionProvider"]
+    loader.active = ["CPUExecutionProvider"]
+    with caplog.at_level("INFO"):
+        assert embeddings.load_embedding_model()
+    assert "The GPU could not be used" in caplog.text
+    assert "ready on CPU" in caplog.text

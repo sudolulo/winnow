@@ -117,6 +117,11 @@ def _stub_stack(tmp_path, providers=None, ort_error=None, loadable=()):
 
 CUDA12_LIBS = ["libcudart.so.12", "libcudnn.so.9", "libcufft.so.11", "libcurand.so.10"]
 CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+ROCM_LIBS = [
+    "libamdhip64.so.6", "libhipblas.so.2", "libhipfft.so.0", "libMIOpen.so.1",
+    "librocm_smi64.so.7", "libroctracer64.so.4",
+]
+ROCM_PROVIDERS = ["MIGraphXExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"]
 
 
 @pytest.mark.parametrize(
@@ -127,8 +132,9 @@ CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         ("gpu", None, "libcudart.so.13: cannot open shared object file", CUDA12_LIBS, 1),
         ("gpu", CUDA_PROVIDERS, None, [n for n in CUDA12_LIBS if n != "libcudnn.so.9"], 1),
         ("cpu", ["CPUExecutionProvider"], None, [], 0),
-        ("rocm", ["MIGraphXExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"], None, [], 0),
-        ("rocm", ["AzureExecutionProvider", "CPUExecutionProvider"], None, [], 1),
+        ("rocm", ROCM_PROVIDERS, None, ROCM_LIBS, 0),
+        ("rocm", ROCM_PROVIDERS, None, [], 1),
+        ("rocm", ["AzureExecutionProvider", "CPUExecutionProvider"], None, ROCM_LIBS, 1),
         ("intel", ["OpenVINOExecutionProvider", "CPUExecutionProvider"], None, [], 0),
         ("intel", ["AzureExecutionProvider", "CPUExecutionProvider"], None, [], 1),
     ],
