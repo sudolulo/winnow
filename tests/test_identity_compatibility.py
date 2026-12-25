@@ -33,6 +33,8 @@ def configure_upload(monkeypatch, tmp_path):
     ))
     monkeypatch.setattr(executor, "get_frigate_version", lambda: None)
     monkeypatch.setattr(executor, "get_all_frigate_person_files", lambda: {"Alice": [], "Bob": []})
+    monkeypatch.setattr(executor, "get_frigate_person_files", lambda name: [])
+    monkeypatch.setattr(executor, "find_new_files", lambda name, before: ["new.webp"])
     return executor
 
 
@@ -54,7 +56,6 @@ def test_real_selection_then_upload_keeps_shared_asset_independent(context, monk
     posts = []
     monkeypatch.setattr(executor, "request_same_origin", lambda method, url, **kw:
         (posts.append((method, url, kw["files"]["file"][1].read())) or Mock(status_code=200)))
-    monkeypatch.setattr(executor, "reconcile_frigate_mappings", lambda *a: None)
     people = [{"id": "p1", "name": "Alice"}, {"id": "p2", "name": "Bob"}]
     instance = instance_key("http://immich.test", "http://frigate.test")
     for person in people:
@@ -83,19 +84,20 @@ def test_replacement_trace_with_scoped_mark(context, monkeypatch, tmp_path):
     (folder / "0.jpg").write_bytes(b"crop")
     monkeypatch.setattr(executor.Config, "MAX_AUTO_IMAGES", 1)
     monkeypatch.setattr(executor, "get_all_frigate_person_files", lambda: {"Alice": ["old.jpg"]})
+    monkeypatch.setattr(executor, "get_frigate_person_files", lambda name: ["old.jpg"])
     events = []
     monkeypatch.setattr(executor, "delete_frigate_person_files", lambda name, files:
         (events.append(("delete", name, files)) or True))
     monkeypatch.setattr(executor, "request_same_origin", lambda method, url, **kw:
         (events.append(("post", method, url, kw["files"]["file"][1].read())) or Mock(status_code=200)))
-    monkeypatch.setattr(executor, "reconcile_frigate_mappings", lambda *args: events.append(("reconcile", *args)))
+    monkeypatch.setattr(executor, "find_new_files", lambda *args: events.append(("list", *args)) or ["new.webp"])
     executor.upload_to_frigate([{"person": {"id": "p1", "name": "Alice"}, "asset_map": {"0.jpg": "new"},
         "score_map": {"0.jpg": 10.0}, "config": {"quality_replacement": True}}])
-    assert events == [("delete", "Alice", ["old.jpg"]),
+    assert events == [
         ("post", "POST", "http://frigate.test/api/faces/Alice/register", b"crop"),
-        ("reconcile", "Alice", {"old.jpg"}, [("0.jpg", "new")])]
+        ("list", "Alice", {"old.jpg"}), ("delete", "Alice", ["old.jpg"])]
     assert context.filter_already_uploaded(["old", "new"], person_name="Alice", instance=instance, person_id="p1") == []
-    assert context.get_tracked_frigate_filenames("Alice") == set()
+    assert context.get_tracked_frigate_filenames("Alice") == {"new.webp"}
 
 
 def test_explicit_reset_deletes_only_existing_name_mapping(context, monkeypatch):

@@ -188,9 +188,8 @@ def test_reconciliation_poll_wait_and_read_stop(monkeypatch):
 
     monkeypatch.setattr(reconcile, "get_frigate_person_files", files)
     monkeypatch.setattr(http.time, "sleep", lambda s: pytest.fail("uninterruptible poll sleep"))
-    monkeypatch.setattr(reconcile, "record_frigate_files_batch", lambda *a: pytest.fail("mapping recorded"))
     with stop_scope(stop), pytest.raises(RunCancelled):
-        reconcile.reconcile_frigate_mappings("Alice", set(), [("0.jpg", "a")])
+        reconcile.find_new_files("Alice", set())
     assert reads == ["Alice"]
 
 
@@ -201,11 +200,8 @@ def test_reconciliation_without_stop_keeps_legacy_sleep(monkeypatch):
     answers = iter([[], ["new.webp"]])
     monkeypatch.setattr(reconcile, "get_frigate_person_files", lambda name: next(answers))
     monkeypatch.setattr(http.time, "sleep", sleeps.append)
-    recorded = []
-    monkeypatch.setattr(reconcile, "record_frigate_files_batch", lambda name, m: recorded.append(m))
-    reconcile.reconcile_frigate_mappings("Alice", set(), [("0.jpg", "a")])
+    assert reconcile.find_new_files("Alice", set()) == ["new.webp"]
     assert sleeps == [1]
-    assert recorded == [{"new.webp": "a"}]
 
 
 def test_reset_all_stops_before_next_person_and_keeps_tracker(monkeypatch, tmp_path):
@@ -218,9 +214,9 @@ def test_reset_all_stops_before_next_person_and_keeps_tracker(monkeypatch, tmp_p
     ut._cache.clear()
     try:
         ut.mark_uploaded("a", person_name="Alice")
-        ut.record_frigate_files_batch("Alice", {"alice.webp": "a"})
+        ut.record_frigate_file("Alice", "alice.webp", "a")
         ut.mark_uploaded("b", person_name="Bob")
-        ut.record_frigate_files_batch("Bob", {"bob.webp": "b"})
+        ut.record_frigate_file("Bob", "bob.webp", "b")
         stop = threading.Event()
         deletes = []
 
@@ -254,7 +250,7 @@ def _selection_processing(monkeypatch, embedded):
     monkeypatch.setattr(diversity, "assess_quality", lambda *a, **kw: SimpleNamespace(passed=True, blur_score=1.0))
     monkeypatch.setattr(diversity, "_crop_face_from_thumbnail", lambda image, asset, **kw: image.crop((0, 0, 8, 8)))
 
-    def embedding(image, asset_id, *, cache_identity=None):
+    def embedding(image, asset_id, *, cache_identity=None, target_box=None):
         embedded.append(asset_id)
         import numpy as np
 

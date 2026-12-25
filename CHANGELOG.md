@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (upgrade notes)
 
+- **The bundled `compose.yml` now runs on a schedule**: at startup and every Sunday at 3 AM. To run once, remove `CRON_SCHEDULE` and set `restart: "no"`.
+- **`CRON_SCHEDULE` follows `TZ`**, including daylight saving. Containers that set `TZ` or mount `/etc/localtime` may run at a different hour than before; without either, the schedule stays in UTC.
+- **Unclear true/false settings stop winnow**: a value such as `DRY_RUN=ture` counted as false, so the run went live. It is now a configuration error. `on` and `y` now mean true.
+- **`ONLY_PEOPLE` and `SKIP_PEOPLE` also apply to interactive runs.**
+- **Images and releases are now built on Gitea**: every image is published with the same tags to both `ghcr.io/sudolulo/winnow` and `git.arch.fyi/flan/winnow`, so existing setups need no change. New releases appear on [Gitea](https://git.arch.fyi/flan/winnow/releases); GitHub is a mirror that runs no workflows and gets the tags but no release entries.
 - Dependabot is removed (`.github/dependabot.yml`): its update branches lived only on the GitHub mirror and diverged it from Gitea, the canonical repo. GitHub vulnerability alerts stay on, without update PRs.
 - CI: a newer push or PR update cancels the older queued or running test run on the same ref (workflow `concurrency`), so superseded commits no longer hold the shared runner; release and publish workflows queue instead of cancelling.
 - **Exit status is now truthful**: `winnow`, `python -m winnow` and run-once containers exit `0` (clean), `2` (failures plus useful work), `1` (failures without useful work, or a configuration/read error), `130` (Ctrl-C/SIGINT) or `143` (SIGTERM). Previously a run exited `0` even when uploads failed. Scheduled containers log a nonzero run and keep running. See "Exit status and dry run" in the README.
@@ -21,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Wrong-person check**: a crop that Frigate confidently recognizes as someone else is skipped and reported instead of uploaded.
+- **Wrong-person check**: a crop that Frigate recognizes as someone else (from its `unknown_score`) is skipped and reported instead of uploaded. It runs whenever Frigate has any enrolled face. If Frigate cannot answer, or its faces cannot be listed, the photo is left for the next run.
 - **Early stop when Frigate cannot accept faces**: the run fails before reading Immich if face recognition is turned off in Frigate.
 
 ### Changed
@@ -29,14 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Frigate scores no longer go missing mid-run**: Frigate discards its face model after every upload or deletion, so later crops lost their score. All of a person's crops are now scored before the first upload, and winnow waits up to two minutes per person if Frigate is still rebuilding.
 - **Several faces assigned to one person is a skip, not a failure**: such photos are still reported as `target_ambiguous` but no longer make the run exit nonzero.
 - **Leaner test suite**: removed tests that pinned workflow and Dockerfile text, tested the workflow checker against its own mutations, or repeated the same contract over many inputs (925 to 692 tests). The real wheel build and smoke stay in the quality gate, which no longer re-checks them through pytest skips. `scripts/benchmark.py` usage now runs it from a checkout (it is not in the image).
-- **Release and image publishing run only from protected refs**: `release.yml` now triggers on pushed protected `v*` tags and builds the release images itself, replacing the reusable `workflow_call` entry into `docker-publish.yml`, which now runs only on the protected `dev` branch. The manual `workflow_dispatch` release route is removed; create releases by pushing a protected `v*` tag. The release ordering is retained: every release image job needs the `release` job (which itself needs the quality gate below), and the manifest merge needs both `release` and the amd64 build, so no `:latest` or versioned image is pushed unless the GitHub Release step succeeds. The duplicated image jobs are kept identical apart from `needs:`, checked by `tests/test_workflows.py`.
+- **Release and image publishing run only from protected refs**: pushing a protected `v*` tag creates the release and then its images (`release.yml`), and pushing to the protected `dev` branch publishes the `:dev` images (`docker-publish.yml`). The manual release route is removed. Both use one shared workflow, `images.yml`, which builds each variant once and moves the tags only after every variant has built. No release image is published unless the quality gate and the release succeed.
 - **Release tags are validated and step outputs no longer reach shell source**: the release job rejects any tag that is not `vMAJOR.MINOR.PATCH[-PRERELEASE]`; tag, version, digest and image-tag values now pass through `env:` and are expanded as quoted shell words or array arguments instead of being substituted into `run:` scripts, and the changelog lookup matches the version literally rather than as a regex.
 - **Secret scan pins its scanner and scans full history**: the Gitea secret-scan workflow runs Gitleaks 8.30.1 from a digest-pinned container image over the full git history (`fetch-depth: 0`, redacted output) instead of downloading the release archive in the job.
 
 ### Security
 
 - **Same-origin HTTP**: Immich and Frigate requests refuse cross-origin redirects and URLs with embedded credentials, and media downloads are size- and pixel-bounded.
-- **Publication gate**: image publication and releases now require a passing quality gate (locked tests, lint, wheel build and smoke, CPU image smoke) on the exact source commit. It composes with the protected-ref flow: `release.yml` resolves the pushed `v*` tag once to its commit SHA (which must be on `main` and match the `pyproject.toml` and `uv.lock` versions), runs the gate on that SHA, and only then creates the GitHub Release and builds the release images from the same SHA; `dev` image builds in `docker-publish.yml` are gated the same way on the pushed commit.
+- **Publication gate**: image publication and releases now require a passing quality gate (locked tests, lint, wheel build and smoke, CPU image smoke) on the exact source commit. It composes with the protected-ref flow: `release.yml` resolves the pushed `v*` tag once to its commit SHA (which must be on `main` and match the `pyproject.toml` and `uv.lock` versions), runs the gate on that SHA, and only then creates the release and builds the release images from the same SHA; `dev` image builds in `docker-publish.yml` are gated the same way on the pushed commit.
 
 - **ONNX security update**: upgrade transitive `onnx` from 1.21.0 to 1.22.0 in `uv.lock` to address six Trivy-reported vulnerabilities.
 
@@ -44,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed replacement no longer loses an image**: the new image is uploaded and recorded before the old one is deleted, and an interrupted delete is finished on the next run.
+- **An interrupted run no longer leaves images outside the cap**: each upload is matched to its Frigate file and saved straight away.
+- **Fewer duplicate uploads**: after a timeout or server error, winnow checks whether Frigate kept the photo before sending it again.
+- **A neighbour's face is never used**: when the named person's own face was not detected, another face in the photo could be cropped or embedded. Such photos are now skipped.
+- **Quality checks apply to every selection path**, including people with few photos, time-spread selection and the fallback after a selection error.
+- **Excluded people are never merged**: `MERGE_DUPLICATE_PEOPLE` ignored `ONLY_PEOPLE` and `SKIP_PEOPLE`.
+- **AMD images use the GPU**: the CPU ONNX Runtime shadowed the ROCm build, and winnow looked for the provider under an old name, so the rocm image ran on the CPU. ROCm and Intel image builds now fail if GPU support is missing.
+- **A failed face model download is retried** instead of disabling embeddings until restart.
+- **Square brackets in names** no longer break log messages, prompts or summaries.
+- **`docker exec -it winnow winnow` works** without the full path, and spaces or trailing slashes in `IMMICH_URL` are ignored.
 - **Small-in-preview faces are no longer dropped**: the early `MIN_FACE_WIDTH` check measured the face in Immich's preview image; it now measures it in the original, falling back to the preview when Immich reports no asset dimensions.
 - **Immich v4 support**: structured search was enabled for exactly v3.4.2, so v4 servers fell back to the deprecated flat search. It is now used on every stable release from v3.4.2.
 - **`MERGE_DUPLICATE_PEOPLE` never worked on current Immich**: winnow sent `PUT`, but the endpoint is `POST`. It now uses `POST /people/merge` (or `POST /people/{id}/merge` before v3.2.1) and checks the per-person results, which Immich returns with status 200 even when a merge fails.
@@ -52,12 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A Frigate problem no longer blacklists photos**: "Face recognition is not enabled" and "Could not process request. Try restarting Frigate" were recorded as permanent rejections. Only "No face was detected" (and HTTP 422) is now; other failures are retried on the next run. Photos rejected this way by earlier versions can be retried with `RETRY_REJECTED`.
 - **Lost Immich names are reported**: if Immich has no named people but winnow has tracked some before (for example after Immich rebuilt its face data), the run now fails with an explanation instead of finishing as a clean run.
 - **Names that Frigate cleans now work**: Frigate drops trailing spaces and reserved characters from folder names, so uploads for a person like `"Ann "` or `A/B` were never mapped and deletions were reported as done when nothing was removed.
-- **CI and test isolation**: the GitHub test job installs system libraries with `sudo` when it is not root, and tests ignore the developer's shell variables and `.env`.
+- **CI and test isolation**: the test job installs system libraries with `sudo` when it is not root, and tests ignore the developer's shell variables and `.env`.
 - **Faces assigned in Frigate during a run are not claimed**: they no longer block winnow from mapping its own uploads.
 - **Rejected photos no longer come back through the fallback**: when no photo could be embedded, the time-spread fallback could pick photos that had just failed the quality checks. They are now left out.
 - **HEIC and RAW photos keep full resolution**: when the original cannot be decoded, winnow tries Immich's converted full-size image before the preview.
 
-- **Face embeddings failed on pre-Turing NVIDIA GPUs**: cuDNN 9.11 dropped Maxwell, Pascal and Volta, so with the locked cuDNN 9.23 the model loaded but every convolution failed with `CUDNN_BACKEND_API_FAILED` and selection fell back to time spread. The gpu extra now requires `nvidia-cudnn-cu12` 9.10.x (the version the CUDA 12.9 base image ships, supporting Maxwell through Blackwell), and Dependabot ignores cuDNN 9.11 and later.
+- **Face embeddings failed on pre-Turing NVIDIA GPUs**: cuDNN 9.11 dropped Maxwell, Pascal and Volta, so with the locked cuDNN 9.23 the model loaded but every convolution failed with `CUDNN_BACKEND_API_FAILED` and selection fell back to time spread. The gpu extra now requires `nvidia-cudnn-cu12` 9.10.x (the version the CUDA 12.9 base image ships, supporting Maxwell through Blackwell).
 
 - **The NVIDIA image could not load InsightFace**: from 1.27, `onnxruntime-gpu` on PyPI is built for CUDA 13 (`libcudart.so.13`), but the gpu image ships CUDA 12.9, so `import onnxruntime` failed and every run logged `InsightFace not installed!` and fell back to time-spread selection without face embeddings. The gpu extra now takes the official CUDA 12.x build of the same release from Microsoft's `onnxruntime-cuda-12` package index (which keeps Maxwell/Pascal/Volta GPUs supported), and every image build now runs `check-inference-stack.py`, which fails the build unless InsightFace and onnxruntime import and, for gpu, the CUDA provider is present and the CUDA 12 libraries load. The index applies to uv (`uv sync`/the image); installing the gpu extra with plain pip needs `--extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/`.
 

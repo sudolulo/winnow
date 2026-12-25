@@ -73,6 +73,11 @@ def _suppress_output():
 _insightface_app = None
 _insightface_loaded = False
 
+# time.monotonic() of the last failed load, or None. Callers load once per person,
+# so this wait keeps an offline host from repeating the download for each of them.
+_load_failed_at = None
+_LOAD_RETRY_SECONDS = 600
+
 
 def _is_force_cpu() -> bool:
     """Check if CPU mode is forced via environment variable."""
@@ -103,10 +108,16 @@ def _preload_cuda_libs() -> None:
 
 
 def get_insightface_app():
-    """Singleton for InsightFace app with automatic GPU/CPU fallback."""
-    global _insightface_app, _insightface_loaded
+    """Singleton for InsightFace app with automatic GPU/CPU fallback.
+
+    A loaded model or a missing package is remembered. Any other failure (such as
+    a failed download) is tried again after ``_LOAD_RETRY_SECONDS``.
+    """
+    global _insightface_app, _insightface_loaded, _load_failed_at
     if _insightface_loaded:
         return _insightface_app
+    if _load_failed_at is not None and time.monotonic() - _load_failed_at < _LOAD_RETRY_SECONDS:
+        return None
 
     ctx_id = -1
     insightface_home = os.environ.get("INSIGHTFACE_HOME", os.path.expanduser("~/.insightface"))
@@ -131,7 +142,7 @@ def get_insightface_app():
 
         gpu_providers = {
             "CUDAExecutionProvider",
-            "ROCmExecutionProvider",
+            "ROCMExecutionProvider",
             "MPSExecutionProvider",
             "CoreMLExecutionProvider",
             "OpenVINOExecutionProvider",
@@ -167,10 +178,11 @@ def get_insightface_app():
 
         t0 = time.time()
         with _suppress_output():
-            _insightface_app = FaceAnalysis(name="buffalo_l", root=insightface_home, providers=providers)
-            _insightface_app.prepare(ctx_id=ctx_id, det_size=(640, 640))
+            app = FaceAnalysis(name="buffalo_l", root=insightface_home, providers=providers)
+            app.prepare(ctx_id=ctx_id, det_size=(640, 640))
 
         logger.info("InsightFace Buffalo_L: ready on %s (%.1fs)", device_str, time.time() - t0)
+        _insightface_app = app
         _insightface_loaded = True
         return _insightface_app
 
@@ -187,24 +199,52 @@ def get_insightface_app():
 
                 t0 = time.time()
                 with _suppress_output():
-                    _insightface_app = FaceAnalysis(
+                    app = FaceAnalysis(
                         name="buffalo_l",
                         root=insightface_home,
                         providers=["CPUExecutionProvider"],
                     )
-                    _insightface_app.prepare(ctx_id=-1, det_size=(640, 640))
+                    app.prepare(ctx_id=-1, det_size=(640, 640))
                 logger.info("InsightFace Buffalo_L: ready on CPU (fallback, %.1fs)", time.time() - t0)
+                _insightface_app = app
                 _insightface_loaded = True
                 return _insightface_app
             except Exception as ex:
                 logger.error("InsightFace CPU fallback failed: %s", ex)
-        _insightface_loaded = True
+        _load_failed_at = time.monotonic()
         return None
 
 
-def get_face_embedding(img_pil: Image.Image) -> np.ndarray | None:
-    """Get embedding of the largest face in a PIL image."""
-    app = get_insightface_app()
+# Detectors draw boxes differently: a box half as wide and high around the same face
+# still has an IoU of 0.25, while an equal-sized neighbour must cover a third of the
+# target box to reach 0.2. IoU also rejects a small background face inside the box.
+_MIN_TARGET_IOU = 0.2
+
+
+def find_target_face(faces, target_box: tuple[float, float, float, float]):
+    """Return the detected face that best overlaps ``target_box``, or None if none really does."""
+
+    def iou(face) -> float:
+        ax1, ay1, ax2, ay2 = face.bbox[:4]
+        bx1, by1, bx2, by2 = target_box
+        overlap = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(0.0, min(ay2, by2) - max(ay1, by1))
+        union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - overlap
+        return overlap / union if union > 0 else 0.0
+
+    best = max(faces, key=iou, default=None)
+    return best if best is not None and iou(best) >= _MIN_TARGET_IOU else None
+
+
+def get_face_embedding(
+    img_pil: Image.Image,
+    target_box: tuple[float, float, float, float] | None = None,
+) -> np.ndarray | None:
+    """Get the embedding of the face at ``target_box`` (default: the whole image).
+
+    Returns None when no detected face overlaps the box, never another face's embedding.
+    """
+    # After a failed load only an explicit load retries, not every photo.
+    app = None if _load_failed_at is not None and not _insightface_loaded else get_insightface_app()
     if not app:
         return None
 
@@ -218,17 +258,8 @@ def get_face_embedding(img_pil: Image.Image) -> np.ndarray | None:
             warnings.filterwarnings("ignore", message=".*estimate.*is deprecated", category=FutureWarning)
             faces = app.get(img_bgr)
 
-        if not faces:
-            return None
-
-        # Return embedding of the face nearest the crop centre; a large margin can pull
-        # a bigger neighbouring face into frame, and max-by-area would pick the wrong person.
-        cx, cy = img_pil.width / 2, img_pil.height / 2
-        nearest = min(
-            faces,
-            key=lambda f: ((f.bbox[0] + f.bbox[2]) / 2 - cx) ** 2 + ((f.bbox[1] + f.bbox[3]) / 2 - cy) ** 2,
-        )
-        return nearest.embedding
+        target = find_target_face(faces, target_box or (0, 0, img_pil.width, img_pil.height))
+        return target.embedding if target is not None else None
     except Exception as e:
         logger.error("Error getting face embedding: %s", e)
         return None
@@ -244,8 +275,9 @@ def get_embedding(
     asset_id: str | None = None,
     *,
     cache_identity: str | None = None,
+    target_box: tuple[float, float, float, float] | None = None,
 ) -> np.ndarray | None:
-    """Get embedding for a face image.
+    """Get embedding for the face at ``target_box`` in an image (default: the whole image).
 
     The disk cache is used only when caching is enabled **and** a safe
     ``cache_identity`` (from ``cache.embedding_identity``) is supplied; it then
@@ -264,7 +296,7 @@ def get_embedding(
         if cached is not None:
             return cached
 
-    emb = get_face_embedding(img_pil)
+    emb = get_face_embedding(img_pil, target_box)
 
     if emb is not None and cache is not None:
         cache.put_identity(cache_identity, emb)

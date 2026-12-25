@@ -10,12 +10,12 @@ from rich.markup import escape
 from rich.prompt import Confirm
 
 from . import __version__
-from .config import Config, _getenv_bool, load_environment
+from .config import Config, ConfigError, _getenv_bool, check_boolean_settings, clean_url, load_environment
 from .executor import execute_jobs, upload_to_frigate
 from .frigate_api import _get_frigate_url, get_face_settings
 from .http import RunCancelled, check_stop, stop_scope
 from .immich_api import ApiReadError, fetch_person_asset_count, get_immich_version, get_people, merge_people
-from .jobs import _show_preview, auto_configure, interactive_configure
+from .jobs import _show_preview, auto_configure, filter_people, interactive_configure
 from .log_config import console, setup_logging
 from .outcomes import SKIPPED, STAGED, UPLOADED, RunOutcome, display_id
 from .selection_errors import SelectionReadError, target_failure_status
@@ -52,7 +52,7 @@ def _handle_trace_crop(size_str: str) -> int:
         rprint(f"[bold red]TRACE_CROP_SIZE must be an integer, got: {escape(repr(size_str))}[/bold red]")
         return 1
 
-    immich_url = os.environ.get("IMMICH_URL", "").rstrip("/")
+    immich_url = clean_url(os.environ.get("IMMICH_URL"))
     try:
         matches = find_by_crop_dimension(size)
     except Exception as exc:
@@ -66,7 +66,7 @@ def _handle_trace_crop(size_str: str) -> int:
 
     rprint(f"\n[bold]Crops matching dimension {size}px:[/bold] ({len(matches)} found)\n")
     for m in matches:
-        rprint(f"  [bold cyan]{m['person']}[/bold cyan]")
+        rprint(f"  [bold cyan]{escape(m['person'])}[/bold cyan]")
         rprint(f"    Dimensions:   {m['width']}×{m['height']}px")
         rprint(f"    Asset ID:     {display_id(m['asset_id'])}")
         if immich_url:
@@ -76,7 +76,7 @@ def _handle_trace_crop(size_str: str) -> int:
         fscore = m.get("frigate_score")
         rprint(f"    Frigate score: {fscore:.2f}" if fscore is not None else "    Frigate score: unknown")
         if m.get("frigate_filename"):
-            rprint(f"    Frigate file: {m['frigate_filename']}")
+            rprint(f"    Frigate file: {escape(m['frigate_filename'])}")
         else:
             rprint("    Frigate file: [dim]unmapped (reconciliation race)[/dim]")
         rprint()
@@ -144,10 +144,10 @@ def _handle_duplicate_people(
         for name, ps in sorted(duplicates.items()):
             ordered = sorted(ps, key=lambda x: x.get("assetCount", 0), reverse=True)
             entries = ", ".join(
-                f"[dim]{(p.get('id') or '?')[:8]}…[/dim] ({p.get('assetCount', 0)} assets)"
+                f"[dim]{escape((p.get('id') or '?')[:8])}…[/dim] ({p.get('assetCount', 0)} assets)"
                 for p in ordered
             )
-            rprint(f"  [yellow]{name}[/yellow] → {len(ps)} people: {entries}")
+            rprint(f"  [yellow]{escape(name)}[/yellow] → {len(ps)} people: {entries}")
             skipped = ordered[1:]
             rprint(
                 f"  [dim]  Processing largest only "
@@ -170,7 +170,7 @@ def _handle_duplicate_people(
     for name, ps in sorted(duplicates.items()):
         if name in uncounted:
             # A merge cannot be undone, so never guess which record should survive.
-            rprint(f"  [red]✗ Not merging {name!r}: its asset counts could not be read from Immich[/red]")
+            rprint(f"  [red]✗ Not merging {escape(repr(name))}: its asset counts could not be read from Immich[/red]")
             if outcome is not None:
                 outcome.run_error("merge_failed")
             continue
@@ -179,15 +179,15 @@ def _handle_duplicate_people(
         survivor_id = survivor.get("id")
         merge_ids = [pid for p in ordered[1:] if (pid := p.get("id")) is not None]
         rprint(
-            f"  [cyan]Merging {name!r} inside Immich:[/cyan] keeping "
-            f"[dim]{survivor_id[:8]}…[/dim] ({survivor.get('assetCount', 0)} assets), "
+            f"  [cyan]Merging {escape(repr(name))} inside Immich:[/cyan] keeping "
+            f"[dim]{escape(survivor_id[:8])}…[/dim] ({survivor.get('assetCount', 0)} assets), "
             f"absorbing {len(merge_ids)} smaller duplicate(s)..."
         )
         if merge_people(survivor_id, merge_ids):
-            rprint(f"  [green]✓ Merged {name!r}[/green]")
+            rprint(f"  [green]✓ Merged {escape(repr(name))}[/green]")
             merged += 1
         else:
-            rprint(f"  [red]✗ Failed to merge {name!r}[/red]")
+            rprint(f"  [red]✗ Failed to merge {escape(repr(name))}[/red]")
             if outcome is not None:
                 outcome.run_error("merge_failed")
 
@@ -290,6 +290,9 @@ def run_once(*, stop: threading.Event | None = None) -> RunOutcome:
         outcome.merge(cancelled.outcome)
         outcome.run_error("cancelled")
         rprint("[bold yellow]Stop requested; no further remote requests were started.[/bold yellow]")
+    except ConfigError as error:
+        rprint(f"[bold red]Configuration Error:[/bold red] {escape(str(error))}")
+        outcome.run_error("config_invalid")
     except PostMergeReadError:
         outcome.run_error("people_refetch_failed")
     except ApiReadError:
@@ -305,12 +308,13 @@ def run_once(*, stop: threading.Event | None = None) -> RunOutcome:
 
 
 def _run(outcome: RunOutcome) -> None:
+    check_boolean_settings()
     console.print(f"""
     [bold blue]winnow[/bold blue] [dim]v{__version__}[/dim]
     [dim]Immich -> Frigate Training Data Curator[/dim]
         """)
 
-    _FALSY = {"", "false", "0", "no", "off"}
+    _FALSY = {"", "false", "0", "no", "n", "off"}
     set_unsupported = [v for v in _UNSUPPORTED_VARS if os.environ.get(v, "").strip().lower() not in _FALSY]
     if set_unsupported:
         console.print(
@@ -389,7 +393,7 @@ def _run_validated(outcome: RunOutcome, *, auto_mode: bool, dry_run: bool) -> No
                 rprint("[dim]No tracking data to reset.[/dim]")
         else:
             reset_person(reset_person_name)
-            rprint(f"[bold yellow]Reset tracking data for: {reset_person_name}[/bold yellow]")
+            rprint(f"[bold yellow]Reset tracking data for: {escape(reset_person_name)}[/bold yellow]")
 
     # Show per-person tracker summary if data exists
     summary = get_person_summary()
@@ -402,7 +406,7 @@ def _run_validated(outcome: RunOutcome, *, auto_mode: bool, dry_run: bool) -> No
                 else ""
             )
             rprint(
-                f"  [dim]{person_name}: {counts['uploaded']} uploaded,"
+                f"  [dim]{escape(person_name)}: {counts['uploaded']} uploaded,"
                 f" {counts['rejected']} rejected{frigate_part}[/dim]"
             )
 
@@ -426,7 +430,13 @@ def _run_validated(outcome: RunOutcome, *, auto_mode: bool, dry_run: bool) -> No
         rprint("[dim]No people returned by Immich.[/dim]")
         return
 
-    people = _handle_duplicate_people(people, dry_run=dry_run, outcome=outcome)
+    # Merges are permanent, so excluded people must never reach them. The merge
+    # path re-reads everyone from Immich, so its result is filtered again.
+    people = filter_people(people)
+    if not people:
+        rprint("[yellow]No people match ONLY_PEOPLE and SKIP_PEOPLE.[/yellow]")
+        return
+    people = filter_people(_handle_duplicate_people(people, dry_run=dry_run, outcome=outcome))
     if not people:
         rprint("[dim]No people remain after duplicate handling.[/dim]")
         return
@@ -486,6 +496,9 @@ def main() -> int:
         # Staging is the intended output only when no Frigate URL is configured;
         # otherwise a staged crop alone is not completion.
         return outcome.exit_code(upload_required=bool(_get_frigate_url()))
+    except ConfigError as error:
+        rprint(f"[bold red]Configuration Error:[/bold red] {escape(str(error))}")
+        return 1
     except KeyboardInterrupt:
         rprint("\n[bold red]Aborted by user.[/bold red]")
         return 130

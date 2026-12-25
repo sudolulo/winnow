@@ -6,6 +6,7 @@ One process owns the container lifetime, selected by ``CRON_SCHEDULE``:
 * set but empty: manual mode, stay alive and run nothing (use ``docker exec``);
 * a cron expression: run immediately, then schedule each next slot from the
   completion time of the previous run (missed slots are skipped, no catch-up).
+  Slots are local wall-clock times in ``TZ``; without it the image uses UTC.
 
 Models loaded by a run stay resident for later scheduled runs because every
 run happens in this process. SIGTERM/SIGINT request a cooperative stop: no new
@@ -29,6 +30,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, tzinfo
+from zoneinfo import ZoneInfo
 
 from .outcomes import STAGED, UPLOADED, RunOutcome
 
@@ -42,6 +45,7 @@ STATUS_FILE = "status.json"
 _PREFIX = "winnow-"
 _MAX_WAIT = 60.0  # bounded stop-aware wait chunk; a stop wakes it immediately
 _MAX_STATUS_BYTES = 65536
+_LOCALTIME = "/etc/localtime"
 
 MODES = ("once", "manual", "scheduled")
 PHASES = ("starting", "running", "idle", "manual", "stopping", "failed")
@@ -117,8 +121,23 @@ def _failed_outcome(reason: str) -> RunOutcome:
     return outcome
 
 
-def _local_time(timestamp: float) -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
+def _schedule_timezone(environ: Mapping[str, str]) -> tzinfo:
+    """Zone for CRON_SCHEDULE: TZ if set, else the system zone, else UTC (the image default)."""
+    name = environ.get("TZ")
+    if name is not None:
+        name = name.removeprefix(":")
+        if not name:
+            return UTC
+        try:
+            return ZoneInfo(name)
+        except (KeyError, ValueError, OSError):
+            print(f"Warning: TZ={name!r} is not a known time zone name; CRON_SCHEDULE uses UTC.", flush=True)
+            return UTC
+    try:
+        with open(_LOCALTIME, "rb") as handle:
+            return ZoneInfo.from_file(handle)
+    except (ValueError, OSError):
+        return UTC
 
 
 def run_container(
@@ -162,6 +181,7 @@ def run_container(
             write("failed")
             return 1
         cron = croniter
+        timezone = _schedule_timezone(environ)
 
     write("starting")
     if mode == "manual":
@@ -199,13 +219,14 @@ def run_container(
         else:
             print("winnow run complete", flush=True)
         try:
-            next_slot = float(cron(expression, last_at).get_next(float))
+            next_run = cron(expression, datetime.fromtimestamp(last_at, timezone)).get_next(datetime)
+            next_slot = next_run.timestamp()
         except Exception as exc:
             print(f"Error: CRON_SCHEDULE has no next run time ({type(exc).__name__}).", flush=True)
             write("failed")
             return 1
         write("idle", next_slot)
-        print(f"Next run: {_local_time(next_slot)}", flush=True)
+        print(f"Next run: {next_run:%Y-%m-%d %H:%M:%S %Z}", flush=True)
         while not stop.is_set() and clock() < next_slot:
             wait(min(_MAX_WAIT, max(0.0, next_slot - clock())))
 
@@ -618,6 +639,7 @@ def main() -> int:
     environ = dict(os.environ)
     # Imported once: models loaded by a run stay resident for later runs.
     from . import cli
+    from .config import ConfigError, _getenv_bool, check_boolean_settings
 
     cli.load_environment()
     if os.environ.get("TRACE_CROP_SIZE", "").strip() and resolve_mode(environ)[0] != "manual":
@@ -625,6 +647,11 @@ def main() -> int:
         # entrypoint either, so it stays a one-shot CLI invocation. Manual
         # mode (CRON_SCHEDULE="") idled without tracing and still does.
         return cli.main()
+    try:
+        check_boolean_settings()
+    except ConfigError as exc:
+        print(f"Configuration Error: {exc}", flush=True)
+        return 1
     stop = StopEvent()
     install_signal_handlers(
         stop, interactive=resolve_mode(environ)[0] == "once" and sys.stdin.isatty()
@@ -636,7 +663,6 @@ def main() -> int:
         return 1
     status.start_heartbeat(clock=time.time)
     try:
-        from .config import _getenv_bool
         from .log_config import setup_logging
 
         def run(token: threading.Event) -> RunOutcome:
