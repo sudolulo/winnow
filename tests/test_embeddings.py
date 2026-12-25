@@ -108,7 +108,8 @@ def test_missing_package_is_not_retried(loader, monkeypatch):
     assert loader.loads == []
 
 
-def test_rocm_provider_selects_the_gpu(loader, caplog):
+def test_rocm_provider_selects_the_gpu(loader, caplog, monkeypatch):
+    monkeypatch.setattr(embeddings, "_amd_gpu_available", lambda: True)
     loader.providers = ["MIGraphXExecutionProvider", "ROCMExecutionProvider"]
     with caplog.at_level("INFO"):
         assert embeddings.load_embedding_model()
@@ -117,8 +118,18 @@ def test_rocm_provider_selects_the_gpu(loader, caplog):
     assert "ready on GPU" in caplog.text
 
 
-def test_silent_fallback_to_the_cpu_is_reported(loader, caplog):
+@pytest.mark.parametrize("gpu,force_cpu", [(False, "false"), (True, "true")])
+def test_rocm_is_not_requested_without_a_gpu_or_with_force_cpu(loader, monkeypatch, gpu, force_cpu):
+    monkeypatch.setattr(embeddings, "_amd_gpu_available", lambda: gpu)
+    monkeypatch.setenv("FORCE_CPU", force_cpu)
     loader.providers = ["ROCMExecutionProvider"]
+    assert embeddings.load_embedding_model()
+    assert loader.loads == [-1]
+    assert loader.requested == ["CPUExecutionProvider"]
+
+
+def test_silent_fallback_to_the_cpu_is_reported(loader, caplog):
+    loader.providers = ["CUDAExecutionProvider"]
     loader.active = ["CPUExecutionProvider"]
     with caplog.at_level("INFO"):
         assert embeddings.load_embedding_model()

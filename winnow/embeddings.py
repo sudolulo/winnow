@@ -5,6 +5,7 @@ Embedding interface for face diversity selection.
 - Caching: Disk-based cache avoids recomputation on reruns
 """
 
+import ctypes
 import importlib
 import logging
 import os
@@ -102,6 +103,19 @@ def _preload_cuda_libs() -> None:
         logger.warning("Failed to preload CUDA/cuDNN DLLs: %s", e)
 
 
+def _amd_gpu_available() -> bool:
+    """Whether the ROCm runtime sees a GPU.
+
+    onnxruntime-rocm aborts the whole process when there is none, so ask first.
+    """
+    try:
+        count = ctypes.c_int(0)
+        return ctypes.CDLL("libamdhip64.so.6").hipGetDeviceCount(ctypes.byref(count)) == 0 and count.value > 0
+    except (OSError, AttributeError) as e:
+        logger.debug("ROCm runtime unavailable: %s", e)
+        return False
+
+
 # =============================================================================
 # InsightFace (Faces)
 # =============================================================================
@@ -139,6 +153,10 @@ def get_insightface_app():
         # TensorRT and MIGraphX are compiled in, but their libraries are not in the images
         unused = {"TensorrtExecutionProvider", "MIGraphXExecutionProvider"}
         providers = [p for p in ort.get_available_providers() if p not in unused]
+        if _is_force_cpu():
+            providers = ["CPUExecutionProvider"]
+        elif "ROCMExecutionProvider" in providers and not _amd_gpu_available():
+            providers.remove("ROCMExecutionProvider")
         logger.debug("ONNX providers available: %s", providers)
 
         gpu_providers = {

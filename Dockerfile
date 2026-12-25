@@ -175,7 +175,8 @@ https://repositories.intel.com/graphics/ubuntu jammy flex" \
 
 # AMD: onnxruntime-rocm bundles no ROCm libraries, and without them it silently
 # runs on the CPU. Stay on ROCm 6.4: 7.x has different library versions. The pin
-# prefers AMD's packages over Ubuntu's own builds of the same names.
+# prefers AMD's packages over Ubuntu's own builds of the same names. rocm-smi-lib
+# pulls in Ubuntu's python3, which takes over the /usr/bin/python3 link the venv uses.
 RUN if [ "$VARIANT" = "rocm" ]; then \
         apt-get update \
         && apt-get install -y --no-install-recommends curl gnupg \
@@ -189,6 +190,7 @@ https://repo.radeon.com/rocm/apt/6.4.4 noble main" \
         && apt-get update \
         && apt-get install -y --no-install-recommends \
                hip-runtime-amd hipblas hipfft miopen-hip rocm-smi-lib roctracer \
+        && ln -sf /usr/bin/python3.13 /usr/bin/python3 \
         && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf && ldconfig \
         && apt-get remove -y --autoremove curl gnupg \
         && rm -rf /var/lib/apt/lists/*; \
