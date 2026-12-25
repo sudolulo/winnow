@@ -436,7 +436,8 @@ def _select_by_embedding(
     2. Quality filtering
     3. Face crop extraction
     4. Embedding computation
-    5. Cluster-aware selection with hard example weighting
+    5. Outlier and near-duplicate removal
+    6. Cluster-aware selection with hard example weighting
 
     A candidate whose target crop is unavailable is never embedded as the
     whole photo: it gets a ``target_crop_unavailable`` diagnostic (appended to
@@ -581,11 +582,17 @@ def _select_by_embedding(
             raise SelectionReadError(list(crop_failures))
         return _select_time_spread(remaining, limit)
 
+    # Must run before any diversity step: those prefer unusual faces, so a photo
+    # Immich assigned to the wrong person would be among the first picks.
+    embeddings, valid_candidates, confidence_scores = _drop_outliers(
+        embeddings, valid_candidates, confidence_scores
+    )
+
     if limit != "auto" and len(valid_candidates) < limit:
         logger.warning("Only %s valid embeddings. Returning all.", len(valid_candidates))
         return valid_candidates
 
-    # --- Phase 5: Near-duplicate removal ---
+    # --- Phase 5: Near-duplicate removal (after outliers) ---
     # Burst shots and repeated near-identical photos produce embeddings that are
     # close but not identical, so FPS doesn't filter them out on its own.
     # Greedily drop any candidate within DEDUP_THRESHOLD cosine distance of a
@@ -605,6 +612,51 @@ def _select_by_embedding(
         valid_candidates,
         limit,
         confidence_scores=confidence_scores,
+    )
+
+
+# =============================================================================
+# Outlier Removal
+# =============================================================================
+
+_OUTLIER_SIMILARITY = 0.30  # cosine similarity to the person's typical face; Frigate uses the same cutoff
+_OUTLIER_MIN_FACES = 5  # fewer faces cannot show what is typical
+
+
+def _drop_outliers(
+    embeddings: list,
+    candidates: list,
+    confidence_scores: list,
+) -> tuple[list, list, list]:
+    """Drop faces that do not resemble the rest: usually someone else's photo."""
+    unchanged = embeddings, candidates, confidence_scores
+    if len(embeddings) < _OUTLIER_MIN_FACES:
+        return unchanged
+
+    emb_matrix = np.vstack(embeddings)
+    emb_normed = emb_matrix / np.maximum(np.linalg.norm(emb_matrix, axis=1, keepdims=True), 1e-8)
+
+    # Re-average the closest 85% so wrong faces stop pulling the centre.
+    center = emb_normed.mean(axis=0)
+    n_core = round(len(emb_normed) * 0.85)
+    for _ in range(5):
+        core = np.argsort(-(emb_normed @ center))[:n_core]
+        center = emb_normed[core].mean(axis=0)
+    center /= max(float(np.linalg.norm(center)), 1e-8)
+
+    kept = np.flatnonzero(emb_normed @ center >= _OUTLIER_SIMILARITY)
+    dropped = len(embeddings) - len(kept)
+    if not dropped:
+        return unchanged
+    if len(kept) * 2 < len(embeddings):
+        logger.warning("These faces have no clear majority look; skipping outlier removal.")
+        return unchanged
+
+    logger.info("Outlier removal dropped %s images that do not resemble this person's other photos.", dropped)
+    return (
+        [embeddings[i] for i in kept],
+        [candidates[i] for i in kept],
+        [confidence_scores[i] for i in kept],
     )
 
 

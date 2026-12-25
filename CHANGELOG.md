@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Photos of the wrong person are no longer picked first**: selection favours unusual faces, so a photo Immich assigned to the wrong person was among the likeliest picks. With five or more usable faces, those that do not resemble the person's other photos are now dropped before selection. In a test on public photos with 10% wrong faces, correct confident matches at the default limit of 5 rose from 25% to 71%.
 - **A failed replacement no longer loses an image**: the new image is uploaded and recorded before the old one is deleted, and an interrupted delete is finished on the next run.
 - **An interrupted run no longer leaves images outside the cap**: each upload is matched to its Frigate file and saved straight away.
 - **Fewer duplicate uploads**: after a timeout or server error, winnow checks whether Frigate kept the photo before sending it again.

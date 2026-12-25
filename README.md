@@ -42,9 +42,11 @@ Immich library
    • InsightFace (ArcFace / Buffalo_L) → 512-dim vector
       │
       ▼
-5. Near-duplicate removal — greedy cosine-distance pass drops burst shots
-   and near-identical photos before clustering runs; the highest-quality
-   image from each near-duplicate group is kept
+5. Clean-up before selection
+   • Outlier removal — with five or more faces, drops those that do not
+     resemble the person's other photos, usually someone Immich mislabelled
+   • Near-duplicate removal — a greedy cosine-distance pass drops burst shots
+     and near-identical photos, keeping the highest-quality image of each group
       │
       ▼
 6. Diversity selection
