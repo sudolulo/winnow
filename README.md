@@ -96,8 +96,8 @@ Use one `DATA_DIR` per service pair; reuse across pairs or mixed old/new writers
 | Tag | Arch | Acceleration |
 | :-- | :-- | :-- |
 | `:latest` | amd64 | NVIDIA CUDA 12.9.2 · requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) |
-| `:rocm` | amd64 | AMD ROCm · pass `/dev/kfd` + `/dev/dri` |
-| `:intel` | amd64 | Intel Arc / iGPU via OpenVINO · pass `/dev/dri`, set `OPENVINO_DEVICE=GPU` |
+| `:rocm` | amd64 | AMD ROCm 6.4 · pass `/dev/kfd` + `/dev/dri` · not yet tested on a real GPU |
+| `:intel` | amd64 | Intel Arc / iGPU via OpenVINO · pass `/dev/dri`, set `OPENVINO_DEVICE=GPU` · not yet tested on a real GPU |
 | `:cpu` | amd64 + arm64 | CPU only · ~2 GB smaller · no GPU required |
 
 The same images, with the same tags, are published to `ghcr.io/sudolulo/winnow` and `git.arch.fyi/flan/winnow`. The examples use the first.

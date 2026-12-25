@@ -44,13 +44,16 @@ def test_embedding_uses_only_a_face_overlapping_the_target_box(monkeypatch, boxe
 @pytest.fixture
 def loader(monkeypatch):
     """Fake InsightFace whose model loads are recorded and fail while ``error`` is set."""
-    state = types.SimpleNamespace(error=None, prepare_error=None, loads=[], now=1000.0, providers=[])
+    state = types.SimpleNamespace(error=None, prepare_error=None, loads=[], now=1000.0, providers=[], active=None)
 
     class FaceAnalysis:
         def __init__(self, **kwargs):
             if state.error:
                 state.loads.append(None)
                 raise state.error
+            state.requested = kwargs["providers"]
+            session = types.SimpleNamespace(get_providers=lambda: state.active or state.requested)
+            self.models = {"recognition": types.SimpleNamespace(session=session)}
 
         def prepare(self, ctx_id, det_size):
             state.loads.append(ctx_id)
@@ -105,7 +108,19 @@ def test_missing_package_is_not_retried(loader, monkeypatch):
     assert loader.loads == []
 
 
-def test_rocm_provider_selects_the_gpu(loader):
-    loader.providers = ["ROCMExecutionProvider"]
-    assert embeddings.load_embedding_model()
+def test_rocm_provider_selects_the_gpu(loader, caplog):
+    loader.providers = ["MIGraphXExecutionProvider", "ROCMExecutionProvider"]
+    with caplog.at_level("INFO"):
+        assert embeddings.load_embedding_model()
     assert loader.loads == [0]
+    assert loader.requested == ["ROCMExecutionProvider", "CPUExecutionProvider"]
+    assert "ready on GPU" in caplog.text
+
+
+def test_silent_fallback_to_the_cpu_is_reported(loader, caplog):
+    loader.providers = ["ROCMExecutionProvider"]
+    loader.active = ["CPUExecutionProvider"]
+    with caplog.at_level("INFO"):
+        assert embeddings.load_embedding_model()
+    assert "The GPU could not be used" in caplog.text
+    assert "ready on CPU" in caplog.text

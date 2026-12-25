@@ -136,8 +136,9 @@ def get_insightface_app():
         else:
             logger.info("InsightFace Buffalo_L: not cached — downloading now (~300 MB)")
 
-        # Get providers, excluding TensorRT to avoid noisy errors
-        providers = [p for p in ort.get_available_providers() if p != "TensorrtExecutionProvider"]
+        # TensorRT and MIGraphX are compiled in, but their libraries are not in the images
+        unused = {"TensorrtExecutionProvider", "MIGraphXExecutionProvider"}
+        providers = [p for p in ort.get_available_providers() if p not in unused]
         logger.debug("ONNX providers available: %s", providers)
 
         gpu_providers = {
@@ -181,6 +182,13 @@ def get_insightface_app():
             app = FaceAnalysis(name="buffalo_l", root=insightface_home, providers=providers)
             app.prepare(ctx_id=ctx_id, det_size=(640, 640))
 
+        # onnxruntime falls back to the CPU without raising when a GPU library or device is missing
+        if ctx_id == 0 and all(m.session.get_providers() == ["CPUExecutionProvider"] for m in app.models.values()):
+            logger.warning(
+                "The GPU could not be used, so InsightFace is running on the CPU. "
+                "Check that the container has access to the GPU."
+            )
+            device_str = "CPU"
         logger.info("InsightFace Buffalo_L: ready on %s (%.1fs)", device_str, time.time() - t0)
         _insightface_app = app
         _insightface_loaded = True

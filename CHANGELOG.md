@@ -59,7 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A neighbour's face is never used**: when the named person's own face was not detected, another face in the photo could be cropped or embedded. Such photos are now skipped.
 - **Quality checks apply to every selection path**, including people with few photos, time-spread selection and the fallback after a selection error.
 - **Excluded people are never merged**: `MERGE_DUPLICATE_PEOPLE` ignored `ONLY_PEOPLE` and `SKIP_PEOPLE`.
-- **AMD images use the GPU**: the CPU ONNX Runtime shadowed the ROCm build, and winnow looked for the provider under an old name, so the rocm image ran on the CPU. ROCm and Intel image builds now fail if GPU support is missing. Neither image has been tested on a real AMD or Intel GPU yet.
+- **AMD images use the GPU**: the CPU ONNX Runtime shadowed the ROCm build, and winnow looked for the provider under an old name, so the rocm image ran on the CPU. It also contained no ROCm libraries; it now includes ROCm 6.4, which makes it several GB larger. ROCm and Intel image builds now fail if GPU support is missing. Neither image has been tested on a real AMD or Intel GPU yet.
+- **A silent fallback to the CPU is reported**: when the GPU could not be used, the log still said the model was ready on the GPU.
 - **A failed face model download is retried** instead of disabling embeddings until restart.
 - **Square brackets in names** no longer break log messages, prompts or summaries.
 - **`docker exec -it winnow winnow` works** without the full path, and spaces or trailing slashes in `IMMICH_URL` are ignored.
