@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (upgrade notes)
 
+- **The bundled `compose.yml` now runs on a schedule**: at startup and every Sunday at 3 AM. To run once, remove `CRON_SCHEDULE` and set `restart: "no"`.
+- **`CRON_SCHEDULE` follows `TZ`**, including daylight saving. Containers that set `TZ` or mount `/etc/localtime` may run at a different hour than before; without either, the schedule stays in UTC.
+- **Unclear true/false settings stop winnow**: a value such as `DRY_RUN=ture` counted as false, so the run went live. It is now a configuration error. `on` and `y` now mean true.
+- **`ONLY_PEOPLE` and `SKIP_PEOPLE` also apply to interactive runs.**
 - **Images and releases are now built on Gitea**: every image is published with the same tags to both `ghcr.io/sudolulo/winnow` and `git.arch.fyi/flan/winnow`, so existing setups need no change. New releases appear on [Gitea](https://git.arch.fyi/flan/winnow/releases); GitHub is a mirror that runs no workflows and gets the tags but no release entries.
 - Dependabot is removed (`.github/dependabot.yml`): its update branches lived only on the GitHub mirror and diverged it from Gitea, the canonical repo. GitHub vulnerability alerts stay on, without update PRs.
 - CI: a newer push or PR update cancels the older queued or running test run on the same ref (workflow `concurrency`), so superseded commits no longer hold the shared runner; release and publish workflows queue instead of cancelling.
@@ -22,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Wrong-person check**: a crop that Frigate confidently recognizes as someone else is skipped and reported instead of uploaded.
+- **Wrong-person check**: a crop that Frigate recognizes as someone else (from its `unknown_score`) is skipped and reported instead of uploaded. It runs whenever Frigate has any enrolled face. If Frigate cannot answer, or its faces cannot be listed, the photo is left for the next run.
 - **Early stop when Frigate cannot accept faces**: the run fails before reading Immich if face recognition is turned off in Frigate.
 
 ### Changed
@@ -45,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed replacement no longer loses an image**: the new image is uploaded and recorded before the old one is deleted, and an interrupted delete is finished on the next run.
+- **An interrupted run no longer leaves images outside the cap**: each upload is matched to its Frigate file and saved straight away.
+- **Fewer duplicate uploads**: after a timeout or server error, winnow checks whether Frigate kept the photo before sending it again.
+- **A neighbour's face is never used**: when the named person's own face was not detected, another face in the photo could be cropped or embedded. Such photos are now skipped.
+- **Quality checks apply to every selection path**, including people with few photos, time-spread selection and the fallback after a selection error.
+- **Excluded people are never merged**: `MERGE_DUPLICATE_PEOPLE` ignored `ONLY_PEOPLE` and `SKIP_PEOPLE`.
+- **AMD images use the GPU**: the CPU ONNX Runtime shadowed the ROCm build, and winnow looked for the provider under an old name, so the rocm image ran on the CPU. ROCm and Intel image builds now fail if GPU support is missing.
+- **A failed face model download is retried** instead of disabling embeddings until restart.
+- **Square brackets in names** no longer break log messages, prompts or summaries.
+- **`docker exec -it winnow winnow` works** without the full path, and spaces or trailing slashes in `IMMICH_URL` are ignored.
 - **Small-in-preview faces are no longer dropped**: the early `MIN_FACE_WIDTH` check measured the face in Immich's preview image; it now measures it in the original, falling back to the preview when Immich reports no asset dimensions.
 - **Immich v4 support**: structured search was enabled for exactly v3.4.2, so v4 servers fell back to the deprecated flat search. It is now used on every stable release from v3.4.2.
 - **`MERGE_DUPLICATE_PEOPLE` never worked on current Immich**: winnow sent `PUT`, but the endpoint is `POST`. It now uses `POST /people/merge` (or `POST /people/{id}/merge` before v3.2.1) and checks the per-person results, which Immich returns with status 200 even when a merge fails.

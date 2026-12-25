@@ -144,7 +144,10 @@ def test_upload_mark_context_and_remote_trace(identity_context, tmp_path, monkey
     monkeypatch.setattr(executor, "get_tracked_frigate_filenames", lambda name: set())
     monkeypatch.setattr(executor, "get_tracked_frigate_file_count", lambda name: 0)
     monkeypatch.setattr(executor, "has_frigate_scores", lambda name: False)
-    for name in ("begin_batch", "flush_batch"):
+    monkeypatch.setattr(executor, "get_frigate_person_files", lambda name: [])
+    monkeypatch.setattr(executor, "find_new_files", lambda name, before: ["new.webp"] if status == 200 else [])
+    monkeypatch.setattr(executor, "get_superseded_files", lambda name: [])
+    for name in ("begin_batch", "flush_batch", "checkpoint_batch", "clear_superseded_files"):
         monkeypatch.setattr(executor, name, lambda *a, **k: None)
     events = []
 
@@ -155,16 +158,16 @@ def test_upload_mark_context_and_remote_trace(identity_context, tmp_path, monkey
     monkeypatch.setattr(executor, "request_same_origin", request)
     monkeypatch.setattr(executor, "mark_uploaded", lambda *a, **k: events.append(("uploaded", a, k)))
     monkeypatch.setattr(executor, "mark_rejected", lambda *a, **k: events.append(("rejected", a, k)))
-    monkeypatch.setattr(executor, "reconcile_frigate_mappings", lambda *a: events.append(("reconcile", a)))
+    monkeypatch.setattr(executor, "record_frigate_file", lambda *a, **k: events.append(("map", a)))
     job = {"person": {"id": "p1", "name": "Alice"}, "asset_map": {"0.jpg": "a"}}
     executor.upload_to_frigate([job])
     posts = [event for event in events if event[0] == "post"]
-    assert len(posts) == (1 if status == 200 else 2)
+    assert len(posts) == (2 if status == 503 else 1)
     assert all(event[1:] == ("POST", "http://frigate.test/api/faces/Alice/register", b"crop") for event in posts)
     marks = [event for event in events if event[0] in ("uploaded", "rejected")]
     if status == 503:
         assert not marks
-        assert not [event for event in events if event[0] == "reconcile"]
+        assert not [event for event in events if event[0] == "map"]
         return
     assert len(marks) == 1
     kind, args, kwargs = marks[0]
@@ -173,7 +176,7 @@ def test_upload_mark_context_and_remote_trace(identity_context, tmp_path, monkey
     assert kwargs.get("person_id") == "p1"
     assert kwargs.get("instance") == instance_key("http://immich.test", "http://frigate.test")
     assert [event[0] for event in events] == (
-        ["post", "uploaded", "reconcile"] if status == 200 else ["post", "post", "rejected"]
+        ["post", "uploaded", "map"] if status == 200 else ["post", "rejected"]
     )
     if status == 200:
-        assert events[-1][1] == ("Alice", set(), [("0.jpg", "a")])
+        assert events[-1][1] == ("Alice", "new.webp", "a")

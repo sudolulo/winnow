@@ -63,16 +63,22 @@ WORKDIR /app
 
 # Locked third-party dependencies only (--no-install-project): winnow itself is
 # installed below from its built wheel, never editable from source.
-# gpu: insightface also pulls in the CPU onnxruntime, which shares files with
-# onnxruntime-gpu, so the locked, hash-checked GPU build is reinstalled last
-# (same lock, no new resolution) to make its files win.
+# gpu, rocm, intel: insightface also pulls in the CPU onnxruntime, which shares
+# files with the accelerated builds, so the locked, hash-checked accelerated build
+# is reinstalled last (same lock, no new resolution) to make its files win. rocm
+# also needs the CPU module removed; see fix-rocm-onnxruntime.py.
+COPY scripts/docker/fix-rocm-onnxruntime.py /usr/local/lib/winnow/fix-rocm-onnxruntime.py
 COPY pyproject.toml uv.lock ./
 RUN if [ "$VARIANT" = "cpu" ]; then \
         uv sync --frozen --no-dev --no-install-project --extra cpu; \
     elif [ "$VARIANT" = "rocm" ]; then \
-        uv sync --frozen --no-dev --no-install-project --extra rocm; \
+        uv sync --frozen --no-dev --no-install-project --extra rocm && \
+        uv sync --frozen --no-dev --no-install-project --extra rocm --reinstall-package onnxruntime-rocm && \
+        python3 /usr/local/lib/winnow/fix-rocm-onnxruntime.py \
+            /app/.venv/lib/python3.13/site-packages/onnxruntime/capi; \
     elif [ "$VARIANT" = "intel" ]; then \
-        uv sync --frozen --no-dev --no-install-project --extra intel; \
+        uv sync --frozen --no-dev --no-install-project --extra intel && \
+        uv sync --frozen --no-dev --no-install-project --extra intel --reinstall-package onnxruntime-openvino; \
     elif [ "$VARIANT" = "gpu" ]; then \
         uv sync --frozen --no-dev --no-install-project --extra gpu && \
         uv sync --frozen --no-dev --no-install-project --extra gpu --reinstall-package onnxruntime-gpu; \
@@ -125,7 +131,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
     python3.13 python3.13-venv \
-    libgl1 libglib2.0-0 libxext6 \
+    libgl1 libglib2.0-0 libxext6 tzdata \
     && apt-get purge -y --auto-remove curl gnupg software-properties-common \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/python3.13 /usr/bin/python3
@@ -180,6 +186,8 @@ RUN groupadd -g 568 apps && useradd -u 568 -g apps -m -s /bin/bash appuser \
 WORKDIR /app
 USER appuser
 ENV INSIGHTFACE_HOME=/models/.insightface
+# So `docker exec -it winnow winnow` finds the console script.
+ENV PATH="/app/.venv/bin:${PATH}"
 
 # Local-only check of the runner's private status file (process identity,
 # fresh heartbeat, mode-appropriate phase); no service contact or model load.

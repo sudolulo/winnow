@@ -115,14 +115,15 @@ def test_recognize_distinguishes_a_model_that_is_still_building(monkeypatch, tmp
     with pytest.raises(frigate_api.FrigateModelNotReady):
         frigate_api.recognize_face(str(crop))
     body["message"] = "No face was detected."
-    assert frigate_api.recognize_face(str(crop)) is None
+    with pytest.raises(frigate_api.FrigateNoFace):
+        frigate_api.recognize_face(str(crop))
 
 
 @pytest.mark.parametrize("body, expected", [
-    ({"face_recognition": {"enabled": True, "recognition_threshold": 0.8}}, (True, 0.8)),
-    ({"face_recognition": {"enabled": False}}, (False, 0.9)),
-    ({}, (None, 0.9)),
-    ({"face_recognition": {"enabled": "yes", "recognition_threshold": 5}}, (None, 0.9)),
+    ({"face_recognition": {"enabled": True, "unknown_score": 0.8, "recognition_threshold": 0.9}}, (True, 0.8)),
+    ({"face_recognition": {"enabled": False}}, (False, 0.0)),
+    ({}, (None, 0.0)),
+    ({"face_recognition": {"enabled": "yes", "unknown_score": 5}}, (None, 0.0)),
 ])
 def test_face_settings_read_only_valid_values(monkeypatch, body, expected):
     monkeypatch.setenv("FRIGATE_URL", "http://frigate.test")
@@ -133,9 +134,6 @@ def test_face_settings_read_only_valid_values(monkeypatch, body, expected):
 def test_faces_assigned_in_frigate_during_a_run_are_not_claimed(monkeypatch):
     from winnow import reconcile
 
-    recorded = []
     files = ["Ann_1766600000.5.webp", "Ann-1766600001.5.webp"]
     monkeypatch.setattr(reconcile, "get_frigate_person_files", lambda name: files)
-    monkeypatch.setattr(reconcile, "record_frigate_files_batch", lambda name, m: recorded.append(m))
-    reconcile.reconcile_frigate_mappings("Ann", set(), [("0.jpg", "a")])
-    assert recorded == [{"Ann_1766600000.5.webp": "a"}]
+    assert reconcile.find_new_files("Ann", set()) == ["Ann_1766600000.5.webp"]

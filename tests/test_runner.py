@@ -137,6 +137,39 @@ def test_cron_runs_at_startup_then_schedules_from_completion_without_catch_up():
     assert code == 143
 
 
+def _first_slot(environ, now):
+    """Next slot (UTC ISO time) after a startup run that completes at ``now``."""
+    from datetime import UTC, datetime
+
+    from winnow import runner
+
+    stop = runner.StopEvent()
+    clock = FakeClock(datetime.fromisoformat(now).timestamp())
+    _, status, _ = _container(environ, lambda s: _ok(), clock=clock, stop=stop, wait=lambda s: stop.request(15))
+    slot = next(r["next_slot"] for r in status.records if r["phase"] == "idle")
+    return datetime.fromtimestamp(slot, UTC).strftime("%Y-%m-%dT%H:%M")
+
+
+@pytest.mark.parametrize("now,expected,shown", [
+    ("2026-01-15T12:00Z", "2026-01-16T08:00", "2026-01-16 03:00:00 EST"),
+    ("2026-03-07T12:00Z", "2026-03-08T07:00", "2026-03-08 03:00:00 EDT"),  # spring forward
+    ("2026-10-31T12:00Z", "2026-11-01T08:00", "2026-11-01 03:00:00 EST"),  # fall back
+])
+def test_cron_uses_local_time_across_dst(capsys, now, expected, shown):
+    assert _first_slot({"CRON_SCHEDULE": "0 3 * * *", "TZ": "America/New_York"}, now) == expected
+    assert f"Next run: {shown}" in capsys.readouterr().out
+
+
+def test_cron_without_timezone_data_or_with_unknown_tz_is_utc(monkeypatch, tmp_path, capsys):
+    from winnow import runner
+
+    monkeypatch.setattr(runner, "_LOCALTIME", str(tmp_path / "missing"))
+    assert _first_slot({"CRON_SCHEDULE": "0 3 * * *"}, "2026-07-15T12:00Z") == "2026-07-16T03:00"
+    assert "Warning" not in capsys.readouterr().out
+    assert _first_slot({"CRON_SCHEDULE": "0 3 * * *", "TZ": "Mars/Base"}, "2026-07-15T12:00Z") == "2026-07-16T03:00"
+    assert "Warning: TZ='Mars/Base'" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("value", ["not a cron", "   ", "61 * * * *"])
 def test_invalid_cron_fails_before_any_healthy_phase(value):
     # Whitespace is not empty: like the legacy shell test it selects scheduled mode.
@@ -801,3 +834,14 @@ def test_signal_while_scheduled_idle_exits_without_next_run(tmp_path, signum, ex
     assert sum(line == "RUN DONE" for line in seen) == 1
     assert "CANCELLED" not in seen
 
+
+
+def test_main_rejects_a_boolean_typo_before_running(runner_main, monkeypatch, capsys):
+    from winnow import cli, runner
+
+    monkeypatch.setenv("DRY_RUN", "ture")
+    monkeypatch.setenv("CRON_SCHEDULE", "0 3 * * *")
+    monkeypatch.setattr(cli, "run_once", lambda **k: pytest.fail("ran with an unclear DRY_RUN"))
+    monkeypatch.setattr(runner, "run_container", lambda **k: pytest.fail("scheduled with an unclear DRY_RUN"))
+    assert runner.main() == 1
+    assert "DRY_RUN='ture'" in capsys.readouterr().out
