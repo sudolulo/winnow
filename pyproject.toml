@@ -15,10 +15,10 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Image Recognition",
 ]
 dependencies = [
-    "croniter>=5.0.2",
-    "insightface>=0.7.3",
+    "croniter>=8.0.1",
+    "insightface>=2.2",
     "numpy>=2.5.0",
-    "opencv-python-headless>=4.12.0.88",
+    "opencv-python-headless>=5.1.0.95",
     "pathvalidate>=3.3,<3.4",
     "pillow>=12.1.0",
     "python-dotenv>=1.2.1",
@@ -38,7 +38,7 @@ gpu   = [
 ]
 rocm  = ["onnxruntime-rocm>=1.16.0; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 intel = ["onnxruntime-openvino>=1.20.0; sys_platform == 'linux' and platform_machine == 'x86_64'"]
-cpu   = ["onnxruntime>=1.27.0"]
+cpu   = ["onnxruntime>=1.32.0"]
 
 [project.scripts]
 winnow = "winnow.cli:main"
