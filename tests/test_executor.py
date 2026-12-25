@@ -154,11 +154,16 @@ def upload_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(executor.Config, "ENABLE_FRIGATE_SCORES", True)
     monkeypatch.setattr(executor.Config, "MAX_AUTO_IMAGES", 5)
     monkeypatch.setattr(executor, "get_frigate_version", lambda: None)
-    monkeypatch.setattr(executor, "get_all_frigate_person_files", lambda: {"Alice": []})
+    monkeypatch.setattr(executor, "get_all_frigate_person_files", lambda: {"Alice": ["old.jpg"]})
+    monkeypatch.setattr(executor, "get_frigate_person_files", lambda name: ["old.jpg"])
+    monkeypatch.setattr(executor, "find_new_files", lambda name, before: ["new.webp"])
+    monkeypatch.setattr(executor, "get_superseded_files", lambda name: [])
+    monkeypatch.setattr(executor, "recognize_face", lambda *a, **k: ("unknown", 0.5))
     monkeypatch.setattr(executor, "get_tracked_frigate_filenames", lambda name: set())
     monkeypatch.setattr(executor, "get_tracked_frigate_file_count", lambda name: 1)
     monkeypatch.setattr(executor, "has_frigate_scores", lambda name: False)
-    for name in ("begin_batch", "flush_batch", "mark_uploaded", "reconcile_frigate_mappings"):
+    for name in ("begin_batch", "flush_batch", "checkpoint_batch", "mark_uploaded", "mark_rejected",
+                 "record_frigate_file", "clear_superseded_files"):
         monkeypatch.setattr(executor, name, lambda *args, **kwargs: None)
     sent = []
 
@@ -188,7 +193,7 @@ def test_upload_uses_open_crop_after_substitution(upload_fixture, monkeypatch, t
             (root / "Alice" / "0.jpg").symlink_to(outside / "0.jpg")
         with open(path, "rb") as stream:
             assert stream.read() == b"crop"
-        return None
+        return "unknown", 0.5
 
     monkeypatch.setattr(executor, "recognize_face", recognize)
     executor.upload_to_frigate([job])
@@ -255,7 +260,7 @@ def test_upload_retry_keeps_original_inode(upload_fixture, monkeypatch, tmp_path
     root, job, sent = upload_fixture
     outside = tmp_path / "private.jpg"
     outside.write_bytes(b"private")
-    monkeypatch.setattr(executor, "recognize_face", lambda *a, **k: None)
+    monkeypatch.setattr(executor, "find_new_files", lambda name, before: ["new.webp"] if len(sent) > 1 else [])
 
     def post(url, *, files, timeout, allow_redirects):
         sent.append(files["file"][1].read())
@@ -509,21 +514,27 @@ def traced_upload(upload_fixture, monkeypatch):
     """Upload with every remote/tracker seam traced in call order."""
     root, job, sent = upload_fixture
     trace = []
-    monkeypatch.setattr(executor, "recognize_face", lambda *a, **k: trace.append("recognize") or None)
+    monkeypatch.setattr(executor, "recognize_face", lambda *a, **k: trace.append("recognize") or ("unknown", 0.5))
     monkeypatch.setattr(executor, "begin_batch", lambda f: trace.append(("begin", os.path.basename(f))))
     monkeypatch.setattr(executor, "flush_batch", lambda f: trace.append(("flush", os.path.basename(f))))
     monkeypatch.setattr(executor, "mark_uploaded", lambda asset_id, **k: trace.append(("mark", asset_id)))
     monkeypatch.setattr(executor, "mark_rejected", lambda asset_id, **k: trace.append(("reject", asset_id)))
     monkeypatch.setattr(
-        executor, "reconcile_frigate_mappings", lambda name, known, uploaded: trace.append(("reconcile", uploaded)),
+        executor, "record_frigate_file", lambda name, file, asset_id, supersedes=None: trace.append(("map", asset_id)),
     )
     statuses = []
+    answered = []
+    # Frigate has a new file exactly when it accepted the last upload.
+    monkeypatch.setattr(
+        executor, "find_new_files", lambda name, before: ["new.webp"] if answered[-1] == 200 else [],
+    )
 
     def post(url, *, files, timeout, allow_redirects):
         status, text = statuses.pop(0) if statuses else 200, ""
         if isinstance(status, tuple):
             status, text = status
         trace.append(("post", url, status))
+        answered.append(status)
         return Mock(status_code=status, text=text)
 
     monkeypatch.setattr(executor.requests, "post", post)
@@ -547,19 +558,18 @@ def _replacement_setup(traced, monkeypatch):
 _REGISTER = "http://frigate.test/api/faces/Alice/register"
 _BEGIN = [("begin", "frigate_uploaded_ids.json"), ("begin", "frigate_rejected_ids.json")]
 _FLUSH = [("flush", "frigate_uploaded_ids.json"), ("flush", "frigate_rejected_ids.json")]
-_LEGACY_REPLACEMENT_TRACE = [
+_REPLACEMENT_TRACE = [
     *_BEGIN,
-    "recognize", ("delete", ["old.jpg"]), ("unmap", "old.jpg"),
-    ("post", _REGISTER, 503), ("post", _REGISTER, 200), ("mark", "a"),
+    "recognize", ("post", _REGISTER, 503), ("post", _REGISTER, 200), ("mark", "a"), ("map", "a"),
+    ("delete", ["old.jpg"]), ("unmap", "old.jpg"),
     *_FLUSH,
-    ("reconcile", [("0.jpg", "a")]),
 ]
 
 
-def test_replacement_trace_unchanged_and_outcome_observed(traced_upload, monkeypatch):
+def test_replacement_deletes_the_old_file_last(traced_upload, monkeypatch):
     _replacement_setup(traced_upload, monkeypatch)
     run = executor.upload_to_frigate([traced_upload.job])
-    assert traced_upload.trace == _LEGACY_REPLACEMENT_TRACE
+    assert traced_upload.trace == _REPLACEMENT_TRACE
     assert _assets(run) == [("person", "a", "uploaded", "http_accepted")]
     assert _person_errors(run) == []
     assert run.exit_code(upload_required=True) == 0
@@ -576,8 +586,7 @@ def _two_candidate_rejection_setup(traced, monkeypatch):
     monkeypatch.setattr(executor.Config, "MAX_AUTO_IMAGES", 1)
     monkeypatch.setattr(executor, "has_frigate_scores", lambda name: True)
     monkeypatch.setattr(executor, "recognize_face", lambda *a, **k: trace.append("recognize") or ("Alice", 0.1))
-    targets = iter([("old.jpg", "old", 0.9), ("older.jpg", "older", 0.8)])
-    monkeypatch.setattr(executor, "get_most_redundant_mapped_file", lambda *a, **k: next(targets))
+    monkeypatch.setattr(executor, "get_most_redundant_mapped_file", lambda *a, **k: ("old.jpg", "old", 0.9))
     monkeypatch.setattr(
         executor, "delete_frigate_person_files", lambda name, files: trace.append(("delete", files)) or True,
     )
@@ -588,24 +597,23 @@ def _two_candidate_rejection_setup(traced, monkeypatch):
         raise OSError("tracker unwritable")
 
     monkeypatch.setattr(executor, "mark_rejected", reject)
-    traced.statuses.extend([(400, "no face detected"), (400, "no face detected"), 200])
+    traced.statuses.extend([(400, "no face detected"), 200])
 
 
 @pytest.mark.parametrize(
     "scenario", ["retry", "replacement", "rejection_bookkeeping", "failed_delete", "register_exhaustion"],
 )
-def test_outcomes_preserve_legacy_remote_trace(traced_upload, monkeypatch, scenario):
-    """Characterizes (does not endorse) legacy retry/replacement/rejection dispatch order."""
+def test_remote_trace_and_outcome(traced_upload, monkeypatch, scenario):
     trace = traced_upload.trace
     if scenario == "retry":
         traced_upload.statuses.extend([503, 200])
         expected = [*_BEGIN, "recognize", ("post", _REGISTER, 503), ("post", _REGISTER, 200), ("mark", "a"),
-                    *_FLUSH, ("reconcile", [("0.jpg", "a")])]
+                    ("map", "a"), *_FLUSH]
         outcome = [("person", "a", "uploaded", "http_accepted")]
         status = 0
     elif scenario == "replacement":
         _replacement_setup(traced_upload, monkeypatch)
-        expected = _LEGACY_REPLACEMENT_TRACE
+        expected = _REPLACEMENT_TRACE
         outcome = [("person", "a", "uploaded", "http_accepted")]
         status = 0
     elif scenario == "failed_delete":
@@ -613,27 +621,23 @@ def test_outcomes_preserve_legacy_remote_trace(traced_upload, monkeypatch, scena
         monkeypatch.setattr(
             executor, "delete_frigate_person_files", lambda name, files: trace.append(("delete", files)) and False,
         )
-        expected = [*_BEGIN, "recognize", ("delete", ["old.jpg"]), *_FLUSH]
-        outcome = [("person", "a", "failure", "delete_failed")]
-        status = 1
+        expected = [e for e in _REPLACEMENT_TRACE if e[0] != "unmap"]
+        outcome = [("person", "a", "uploaded", "http_accepted"), ("person", "a", "failure", "delete_failed")]
+        status = 2
     elif scenario == "register_exhaustion":
         _replacement_setup(traced_upload, monkeypatch)
         traced_upload.statuses[:] = [503, 503]
-        expected = [*_BEGIN, "recognize", ("delete", ["old.jpg"]), ("unmap", "old.jpg"),
-                    ("post", _REGISTER, 503), ("post", _REGISTER, 503), *_FLUSH]
+        expected = [*_BEGIN, "recognize", ("post", _REGISTER, 503), ("post", _REGISTER, 503), *_FLUSH]
         outcome = [("person", "a", "retryable_failure", "upload_failed")]
         status = 1
     else:
         _two_candidate_rejection_setup(traced_upload, monkeypatch)
-        # Legacy: two dispatches, failed local rejection mark, loop-else restores the
-        # freed slot (so the next candidate is still at cap and replaces again).
         expected = [
             *_BEGIN,
-            "recognize", "recognize", ("delete", ["old.jpg"]), ("unmap", "old.jpg"),
-            ("post", _REGISTER, 400), ("post", _REGISTER, 400), ("reject", "a"),
-            ("delete", ["older.jpg"]), ("unmap", "older.jpg"),
-            ("post", _REGISTER, 200), ("mark", "b"),
-            *_FLUSH, ("reconcile", [("1.jpg", "b")]),
+            "recognize", "recognize",
+            ("post", _REGISTER, 400), ("reject", "a"),
+            ("post", _REGISTER, 200), ("mark", "b"), ("map", "b"), ("delete", ["old.jpg"]), ("unmap", "old.jpg"),
+            *_FLUSH,
         ]
         outcome = [
             ("person", "a", "permanent_rejection", "frigate_rejected"),
@@ -648,11 +652,11 @@ def test_outcomes_preserve_legacy_remote_trace(traced_upload, monkeypatch, scena
 
 
 @pytest.mark.parametrize("match, uploaded", [
-    (("Bob", 0.95), False), (("Bob", 0.85), True), (("unknown", 0.95), True), (("alice", 0.95), True),
+    (("Bob", 0.85), False), (("Bob", 0.75), True), (("unknown", 0.95), True), (("alice", 0.95), True),
 ])
 def test_confident_match_to_someone_else_is_not_uploaded(traced_upload, monkeypatch, match, uploaded):
     monkeypatch.setattr(executor, "recognize_face", lambda *a, **k: match)
-    monkeypatch.setattr(executor, "get_face_settings", lambda: (True, 0.9))
+    monkeypatch.setattr(executor, "get_face_settings", lambda: (True, 0.8))
     monkeypatch.setattr(executor, "get_most_redundant_mapped_file", lambda *a, **k: None)
     run = executor.upload_to_frigate([traced_upload.job])
     # Never a rejection, so a later run can accept the photo.
@@ -677,9 +681,12 @@ def test_waits_a_bounded_time_for_frigate_to_rebuild_its_model(traced_upload, mo
     monkeypatch.setattr(executor, "wait_or_stop", waits.append)
     monkeypatch.setattr(executor, "get_most_redundant_mapped_file", lambda *a, **k: None)
     monkeypatch.setattr(executor, "mark_uploaded", lambda asset_id, **k: marked.append(k["frigate_score"]))
-    executor.upload_to_frigate([traced_upload.job])
+    run = executor.upload_to_frigate([traced_upload.job])
     assert waits == list(executor._MODEL_POLL_DELAYS[:not_ready])
-    assert marked == [score]
+    # Never uploaded without an answer about whose face it is.
+    assert marked == ([score] if score else [])
+    assert _assets(run)[0][2:] == (
+        ("uploaded", "http_accepted") if score else ("retryable_failure", "identity_unverified"))
 
 
 def test_required_upload_failure_reports_upload_failed(traced_upload):
@@ -722,23 +729,24 @@ def test_failed_tracker_mark_after_acceptance_is_bookkeeping_not_retry(traced_up
     ]
 
 
-def test_failed_reconciliation_is_reported_after_acceptance(traced_upload, monkeypatch):
-    def reconcile(*args):
-        raise RuntimeError("frigate down")
+def test_failed_mapping_is_reported_after_acceptance(traced_upload, monkeypatch):
+    def record(*args, **kwargs):
+        raise OSError("tracker")
 
-    monkeypatch.setattr(executor, "reconcile_frigate_mappings", reconcile)
+    monkeypatch.setattr(executor, "record_frigate_file", record)
     run = executor.upload_to_frigate([traced_upload.job])
-    assert _assets(run) == [("person", "a", "uploaded", "http_accepted")]
-    assert _person_errors(run) == [("person", "reconcile_failed")]
+    assert _assets(run) == [
+        ("person", "a", "uploaded", "http_accepted"), ("person", "a", "failure", "bookkeeping_failed"),
+    ]
     assert run.exit_code(upload_required=True) == 2
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
 def test_upload_base_exceptions_propagate_after_flush(traced_upload, monkeypatch, error):
-    def reconcile(*args):
+    def record(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(executor, "reconcile_frigate_mappings", reconcile)
+    monkeypatch.setattr(executor, "record_frigate_file", record)
     with pytest.raises(error):
         executor.upload_to_frigate([traced_upload.job])
     assert traced_upload.trace[-2:] == _FLUSH
@@ -786,7 +794,7 @@ def test_begin_batch_failure_keeps_earlier_acceptance_and_releases_lock(traced_u
     assert _assets(run) == [("person", "a", "uploaded", "http_accepted")]
     assert _person_errors(run) == [("p2", "setup_failed")]
     assert run.exit_code(upload_required=True) == 2
-    bob_trace = trace[trace.index(("reconcile", [("0.jpg", "a")])) + 1:]
+    bob_trace = trace[trace.index(_FLUSH[1]) + 1:]
     if which == "upload":
         assert bob_trace == [("begin", "frigate_uploaded_ids.json")]
     else:
@@ -795,13 +803,13 @@ def test_begin_batch_failure_keeps_earlier_acceptance_and_releases_lock(traced_u
     assert not [t for t in bob_trace if t[0] == "post"]
 
 
-def test_preloop_read_failure_is_run_error_not_crash(traced_upload, monkeypatch):
+def test_listing_failure_is_person_error_not_crash(traced_upload, monkeypatch):
     def fail():
         raise RuntimeError("frigate unreachable at http://secret@x")
 
     monkeypatch.setattr(executor, "get_all_frigate_person_files", fail)
     run = executor.upload_to_frigate([traced_upload.job])
-    assert run.errors == ["upload_aborted"]
+    assert _person_errors(run) == [("person", "setup_failed")]
     assert run.exit_code(upload_required=True) == 1
     assert "secret" not in repr(run)
 
@@ -895,13 +903,15 @@ def test_stop_after_acceptance_completes_bookkeeping_then_stops(traced_upload, m
     _stop_after_post(traced_upload, monkeypatch, stop)
     with stop_scope(stop), pytest.raises(RunCancelled) as cancelled:
         executor.upload_to_frigate([traced_upload.job])
-    # Both crops are scored first. The accepted response is marked and flushed; no
-    # next register and no reconciliation read is dispatched after the stop.
-    assert traced_upload.trace == [*_BEGIN, "recognize", "recognize", ("post", _REGISTER, 200), ("mark", "a"), *_FLUSH]
+    # Both crops are scored first. The accepted upload is marked, mapped and
+    # flushed; no next register is dispatched after the stop.
+    assert traced_upload.trace == [
+        *_BEGIN, "recognize", "recognize", ("post", _REGISTER, 200), ("mark", "a"), ("map", "a"), *_FLUSH,
+    ]
     assert _assets(cancelled.value.outcome) == [("person", "a", "uploaded", "http_accepted")]
 
 
-def test_stop_during_replacement_delete_keeps_unmap_and_skips_register(traced_upload, monkeypatch):
+def test_stop_during_replacement_delete_keeps_unmap_and_skips_the_next_photo(traced_upload, monkeypatch):
     import threading
 
     from winnow.http import RunCancelled, stop_scope
@@ -913,9 +923,11 @@ def test_stop_during_replacement_delete_keeps_unmap_and_skips_register(traced_up
         executor, "delete_frigate_person_files",
         lambda name, files: trace.append(("delete", files)) or stop.set() or True,
     )
+    (traced_upload.root / "Alice" / "1.jpg").write_bytes(b"crop")
+    traced_upload.job["asset_map"] = {"0.jpg": "a", "1.jpg": "b"}
     with stop_scope(stop), pytest.raises(RunCancelled):
         executor.upload_to_frigate([traced_upload.job])
-    assert trace == [*_BEGIN, "recognize", ("delete", ["old.jpg"]), ("unmap", "old.jpg"), *_FLUSH]
+    assert trace == [*_BEGIN, "recognize", *_REPLACEMENT_TRACE[2:]]
 
 
 def test_stop_during_recognition_skips_register(traced_upload, monkeypatch):
@@ -985,7 +997,7 @@ def test_without_stop_scope_cancellation_is_absent(traced_upload):
     (500, "Could not process request. Try restarting Frigate.", False),
 ])
 def test_only_a_missing_face_permanently_rejects_the_photo(traced_upload, status, message, permanent):
-    traced_upload.statuses.extend([(status, message)] * 2)
+    traced_upload.statuses.extend([(status, message)] * 2)  # the second only answers a retried 500
     run = executor.upload_to_frigate([traced_upload.job])
     assert (("reject", "a") in traced_upload.trace) is permanent
     ((_, _, result, _),) = _assets(run)

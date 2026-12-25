@@ -37,11 +37,13 @@ def setup_logging(verbose: bool = False, *, file_output: bool = True) -> logging
         root.removeHandler(h)
 
     # Rich console handler - uses shared console to avoid breaking progress bars
-    root.addHandler(RichHandler(rich_tracebacks=True, markup=True, console=console))
+    # Messages contain person names and other external text, so they are never markup.
+    root.addHandler(RichHandler(rich_tracebacks=True, markup=False, console=console))
 
-    # File handler (always debug level). OUTPUT_DIR wins when set; otherwise the
-    # working directory as before, then the default OUTPUT_DIR (the image's /app
-    # is read-only but /app/frigate_train is writable).
+    # File handler; the root level above still applies, so DEBUG needs VERBOSE.
+    # OUTPUT_DIR wins when set; otherwise the working directory as before, then
+    # the default OUTPUT_DIR (the image's /app is read-only but /app/frigate_train
+    # is writable).
     if file_output:
         output_dir = os.environ.get("OUTPUT_DIR")
         candidates = [output_dir] if output_dir else [".", DEFAULT_OUTPUT_DIR]

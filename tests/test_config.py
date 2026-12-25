@@ -102,3 +102,47 @@ def test_get_headers_returns_api_key(monkeypatch):
     assert headers["Accept"] == "application/json"
 
     _Config.reset()
+
+
+@pytest.mark.parametrize("raw,expected", [
+    *[(v, True) for v in ("true", "1", "yes", "y", "on", " ON ", "True")],
+    *[(v, False) for v in ("false", "0", "no", "n", "off", " Off ")],
+])
+def test_boolean_spellings(monkeypatch, raw, expected):
+    from winnow.config import _getenv_bool
+
+    monkeypatch.setenv("DRY_RUN", raw)
+    assert _getenv_bool("DRY_RUN", not expected) is expected
+
+
+def test_blank_boolean_is_unset_and_a_typo_is_an_error(monkeypatch):
+    from winnow.config import ConfigError, _getenv_bool
+
+    monkeypatch.setenv("DRY_RUN", " ")
+    assert _getenv_bool("DRY_RUN", False) is False
+    monkeypatch.setenv("DRY_RUN", "ture")
+    with pytest.raises(ConfigError, match="DRY_RUN='ture'"):
+        _getenv_bool("DRY_RUN", False)
+
+
+@pytest.mark.parametrize("source", ["env", "file", "prompt"])
+def test_immich_url_is_trimmed(monkeypatch, tmp_path, source):
+    import json
+
+    from winnow import config
+
+    raw = "  http://test:2283// "
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("API_KEY", "test-key")
+    if source == "env":
+        monkeypatch.setenv("IMMICH_URL", raw)
+    elif source == "file":
+        monkeypatch.setenv("IMMICH_URL", "  ")
+        (tmp_path / ".immich_config.json").write_text(json.dumps({"IMMICH_URL": raw}))
+    monkeypatch.setattr(config.Prompt, "ask", lambda *a, **k: raw)
+    config._Config.reset()
+    cfg = config._Config()
+    if source == "prompt":
+        cfg.interactive_setup()
+    assert cfg.IMMICH_URL == "http://test:2283"
+    config._Config.reset()

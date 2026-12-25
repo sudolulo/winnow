@@ -4,18 +4,23 @@ services:
     # to build one locally pass --build-arg VARIANT=cpu (see README).
     image: ghcr.io/sudolulo/winnow:latest
     container_name: winnow
+    # Only variables listed here reach the container. A .env file next to this
+    # one only fills in ${...} values; to set anything else, uncomment it below.
     environment:
       # ── Required ──────────────────────────────────────────────────────────
       - IMMICH_URL=${IMMICH_URL}
       - API_KEY=${API_KEY}
+      # winnow does not log in to Frigate: use the unauthenticated port 5000, on a
+      # trusted network only (see SECURITY.md).
       - FRIGATE_URL=${FRIGATE_URL}
 
       # ── Mode & Strategy ───────────────────────────────────────────────────
       # Auto mode is active by default when no TTY is present (Docker/cron).
       # Set AUTO_MODE=true to force auto mode in an interactive terminal.
       # To run interactively: docker exec -it winnow winnow
-      # - VERBOSE=true                # Enable DEBUG-level console output
+      # - VERBOSE=true                # DEBUG messages on the console and in winnow.log
       # STRATEGY: auto = objective diversity (recommended), standard = 30 imgs, broad = 100 imgs
+      # MAX_AUTO_IMAGES (default 5) caps every strategy and LIMIT.
       - STRATEGY=auto
       # - LIMIT=50                    # Custom image count; overrides STRATEGY preset
 
@@ -24,7 +29,7 @@ services:
       # - SKIP_PEOPLE=Unknown         # Comma-separated; skip these people
       # - MIN_FACE_COUNT=5            # Skip people with fewer than N assets in Immich
       # - YEARS_FILTER=10             # Only include images from the last N years (default: 10)
-      # - MERGE_DUPLICATE_PEOPLE=true # Auto-merge Immich people with the same name (keeps most assets)
+      # - MERGE_DUPLICATE_PEOPLE=true # Permanently merge Immich people with the same name (cannot be undone)
 
       # ── Image Quality ─────────────────────────────────────────────────────
       # - MIN_FACE_WIDTH=90           # Minimum face width in pixels (default: 90)
@@ -36,7 +41,7 @@ services:
       # - MAX_IMAGE_DIMENSION=16384   # Positive maximum width or height
       # - MIN_CONFIDENCE=0.7          # Minimum face detection confidence (default: 0.7)
       # - BLUR_THRESHOLD=120.0        # Laplacian blur threshold; lower = accept more blur (default: 120.0)
-      # - MAX_AUTO_IMAGES=5           # Hard cap on auto-diversity selection (default: 5)
+      # - MAX_AUTO_IMAGES=5           # Max winnow-managed images per person in Frigate (default: 5)
 
       # ── Caching & Models ──────────────────────────────────────────────────
       # - FORCE_CPU=true              # Disable GPU, fall back to CPU
@@ -52,18 +57,23 @@ services:
 
       # ── Scheduling ────────────────────────────────────────────────────────
       # CRON_SCHEDULE controls container lifetime:
-      #   unset          — run once on startup, then exit
+      #   unset          — run once on startup, then exit. Also set restart: "no"
+      #                    below, or Docker restarts it and it runs again endlessly
       #   empty string   — stay alive, run nothing; trigger manually with:
       #                    docker exec -it winnow winnow
       #   cron expression — run on startup, then on schedule
-      # - CRON_SCHEDULE=                # Manual mode (keep alive, no auto-run)
-      # - CRON_SCHEDULE=0 3 * * 0      # Every Sunday at 3 AM
+      - CRON_SCHEDULE=0 3 * * 0        # Every Sunday at 3 AM
       # - CRON_SCHEDULE=0 3 1 * *      # First of every month
+      # - CRON_SCHEDULE=                # Manual mode (keep alive, no auto-run)
+      # - TZ=America/New_York           # Time zone for the schedule (default: UTC)
     volumes:
-      # Replace with absolute paths on your host, e.g. /opt/winnow/models
+      # Replace with absolute paths on your host, e.g. /opt/winnow/models.
+      # winnow runs as UID/GID 568: sudo chown -R 568:568 <each folder>
+      # In output, a person's folder is deleted and recreated each time they are processed.
       - /path/to/winnow/models:/models
       - /path/to/winnow/data:/app/data
       - /path/to/winnow/output:/app/frigate_train
+    # Use "no" if you remove CRON_SCHEDULE.
     restart: unless-stopped
     # Let an in-flight Immich/Frigate request (upload timeout 30 s) finish on docker stop.
     stop_grace_period: 60s
@@ -83,12 +93,12 @@ services:
     #     - /dev/kfd
     #     - /dev/dri
     #   group_add:
-    #     - video
-    #     - render
+    #     - "44"     # host GID of video:  getent group video | cut -d: -f3
+    #     - "993"    # host GID of render: getent group render | cut -d: -f3
     #
     # Intel Arc / iGPU — replace the deploy block above with:
     #   devices:
     #     - /dev/dri
     #   group_add:
-    #     - render
+    #     - "993"    # host GID of render: getent group render | cut -d: -f3
     #   Also set: OPENVINO_DEVICE=GPU in the environment section above.

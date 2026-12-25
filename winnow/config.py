@@ -12,6 +12,18 @@ from rich.prompt import Prompt
 _LEGACY_CONFIG_FILE = Path(".immich_config.json")  # pre-v0.6: lived in process CWD, not on a volume
 
 
+# Every on/off setting, checked together before a run starts. MERGE_DUPLICATE_PEOPLE
+# and DRY_RUN decide whether a run makes permanent changes, so a typo is never guessed.
+_BOOLEAN_SETTINGS = (
+    "AUTO_MODE", "DRY_RUN", "ENABLE_CACHE", "ENABLE_FACE_ALIGNMENT", "ENABLE_FRIGATE_SCORES", "FORCE_CPU",
+    "MERGE_DUPLICATE_PEOPLE", "QUALITY_REPLACEMENT", "RETRY_REJECTED", "USE_FULL_RESOLUTION", "VERBOSE",
+)
+
+
+class ConfigError(ValueError):
+    """An environment variable has a value winnow cannot interpret."""
+
+
 def _getenv_num(name: str, default, cast):
     raw = os.getenv(name)
     if raw is None:
@@ -67,13 +79,30 @@ def load_environment() -> None:
 
 
 def _getenv_bool(name: str, default: bool) -> bool:
+    """Return a true/false setting; unset or blank means ``default``, anything unclear is an error."""
     raw = os.getenv(name)
     if raw is None:
         return default
     raw = raw.strip()
     if not raw:
         return default
-    return raw.lower() in ("true", "1", "yes")
+    value = raw.lower()
+    if value in ("true", "1", "yes", "y", "on"):
+        return True
+    if value in ("false", "0", "no", "n", "off"):
+        return False
+    raise ConfigError(f"{name}={raw!r} is not a true/false value. Use true or false (also 1/0, yes/no, y/n, on/off).")
+
+
+def check_boolean_settings() -> None:
+    """Raise ConfigError if any on/off setting has an unclear value."""
+    for name in _BOOLEAN_SETTINGS:
+        _getenv_bool(name, False)
+
+
+def clean_url(raw: str | None) -> str:
+    """Return a base URL without surrounding whitespace or trailing slashes ('' if unset)."""
+    return (raw or "").strip().rstrip("/")
 
 
 class _Config:
@@ -154,7 +183,7 @@ class _Config:
         self.MAX_MEDIA_BYTES = max_media_bytes
         self.MAX_IMAGE_PIXELS = max_image_pixels
         self.MAX_IMAGE_DIMENSION = max_image_dimension
-        self.IMMICH_URL = os.getenv("IMMICH_URL")
+        self.IMMICH_URL = clean_url(os.getenv("IMMICH_URL"))
         self.API_KEY = os.getenv("API_KEY")
         self.OUTPUT_DIR = os.getenv("OUTPUT_DIR", "./frigate_train")
         self.YEARS_FILTER = _getenv_int("YEARS_FILTER", 10)
@@ -206,7 +235,7 @@ class _Config:
             try:
                 data = json.loads(config_file.read_text())
                 if not self.IMMICH_URL:
-                    self.IMMICH_URL = data.get("IMMICH_URL")
+                    self.IMMICH_URL = clean_url(data.get("IMMICH_URL"))
                 if not os.getenv("OUTPUT_DIR"):
                     self.OUTPUT_DIR = data.get("OUTPUT_DIR", self.OUTPUT_DIR)
             except (json.JSONDecodeError, OSError) as e:
@@ -251,7 +280,7 @@ class _Config:
 
         if not self.IMMICH_URL:
             console.print("[yellow]Immich URL not found.[/yellow]")
-            self.IMMICH_URL = Prompt.ask("Enter Immich URL (e.g. http://192.168.1.5:2283)")
+            self.IMMICH_URL = clean_url(Prompt.ask("Enter Immich URL (e.g. http://192.168.1.5:2283)"))
             self.save()
 
         if not self.API_KEY:

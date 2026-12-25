@@ -5,6 +5,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from rich import print as rprint
+from rich.markup import escape
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
@@ -214,7 +215,7 @@ def _retain_failed_diagnostics(jobs: list[dict], failed: list[TargetEnrichmentEr
 
 def _report_selection_failure(name: str, error: SelectionReadError) -> None:
     rprint(
-        f"  [red]No usable images for {name}: {len(error.diagnostics)} target"
+        f"  [red]No usable images for {escape(name)}: {len(error.diagnostics)} target"
         " enrichment failure(s) (retryable, not rejected).[/red]"
     )
 
@@ -222,12 +223,12 @@ def _report_selection_failure(name: str, error: SelectionReadError) -> None:
 def _configure_person(person: dict, people: list[dict], *, dry_run: bool = False) -> dict | None:
     """Configure training for a single person. Returns job dict or None."""
     name = person["name"]
-    console.print(f"\nSelected: [bold green]{name}[/bold green]")
+    console.print(f"\nSelected: [bold green]{escape(name)}[/bold green]")
 
     years = IntPrompt.ask("Filter images older than (years)", default=Config.YEARS_FILTER)
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=365 * years) if years else None
-    console.print(f"Scanning for {name}...")
+    console.print(f"Scanning for {escape(name)}...")
     with console.status("[bold green]Fetching assets...[/bold green]"):
         all_assets, total_raw = fetch_all_assets(person, cutoff=cutoff)
         recent_assets = filter_recent_assets(all_assets, cutoff=cutoff)
@@ -257,7 +258,7 @@ def _configure_person(person: dict, people: list[dict], *, dry_run: bool = False
         return None
 
     has_embedding = _embedding_for_selection(dry_run)
-    rprint(f"\n[bold cyan]Select Training Strategy for {name}:[/bold cyan]")
+    rprint(f"\n[bold cyan]Select Training Strategy for {escape(name)}:[/bold cyan]")
     limit, selection_mode = _get_strategy_choice(has_embedding)
     if selection_mode == "skip":
         return None
@@ -267,7 +268,7 @@ def _configure_person(person: dict, people: list[dict], *, dry_run: bool = False
         rprint("  [dim]Skipping (0 images selected).[/dim]")
         return None
 
-    rprint(f"  [green]Queued {job['limit']} images for {name}.[/green]")
+    rprint(f"  [green]Queued {job['limit']} images for {escape(name)}.[/green]")
     return job
 
 
@@ -276,6 +277,19 @@ def _valid_people(people: list[dict]) -> list[dict]:
         [p for p in people if (p.get("name") or "").strip() and p.get("id")],
         key=lambda x: x["name"],
     )
+
+
+def filter_people(people: list[dict]) -> list[dict]:
+    """Apply ONLY_PEOPLE and SKIP_PEOPLE (comma-separated names, case-insensitive)."""
+    def names(variable: str) -> set[str]:
+        return {s.strip().casefold() for s in os.environ.get(variable, "").split(",") if s.strip()}
+
+    only, skip = names("ONLY_PEOPLE"), names("SKIP_PEOPLE")
+    return [
+        p for p in people
+        if (not only or (p.get("name") or "").strip().casefold() in only)
+        and (p.get("name") or "").strip().casefold() not in skip
+    ]
 
 
 def interactive_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
@@ -299,7 +313,7 @@ def interactive_configure(people: list[dict], *, dry_run: bool = False) -> list[
         queued_ids = {j["person"]["id"] for j in jobs}
         for idx, p in enumerate(valid_people, 1):
             marker = " [dim](queued)[/dim]" if p.get("id") in queued_ids else ""
-            console.print(f"  [bold]{idx}.[/bold] {p['name']}{marker}")
+            console.print(f"  [bold]{idx}.[/bold] {escape(p['name'])}{marker}")
 
         p_choice = IntPrompt.ask("Enter Number", choices=[str(i) for i in range(1, len(valid_people) + 1)])
         person = valid_people[p_choice - 1]
@@ -335,14 +349,6 @@ def auto_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
         return []
 
     strategy = os.environ.get("STRATEGY", "auto")
-    skip = {s.strip().casefold() for s in os.environ.get("SKIP_PEOPLE", "").split(",") if s.strip()}
-    only = {s.strip().casefold() for s in os.environ.get("ONLY_PEOPLE", "").split(",") if s.strip()}
-
-    if only:
-        valid_people = [p for p in valid_people if p["name"].casefold() in only]
-    if skip:
-        valid_people = [p for p in valid_people if p["name"].casefold() not in skip]
-
     min_face_count = Config.MIN_FACE_COUNT
 
     frigate_counts = get_frigate_face_counts()
@@ -366,7 +372,7 @@ def auto_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
         if capabilities.structured_search and 0 < min_face_count > total_raw:
             eligibility_count = fetch_tagged_asset_count(person)
 
-        rprint(f"  {name}: {total_raw} total, {len(recent_assets)} recent")
+        rprint(f"  {escape(name)}: {total_raw} total, {len(recent_assets)} recent")
 
         # MIN_FACE_COUNT guard: skip people with too few Immich assets.
         # Uses total_raw so that non-dict items from a transient Immich schema
@@ -374,7 +380,10 @@ def auto_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
         # Done here (after fetch) rather than upfront because Immich v2.7.5+
         # dropped assetCount from the /api/people response.
         if min_face_count > 0 and eligibility_count < min_face_count:
-            rprint(f"  [dim]Skipping {name} ({eligibility_count} assets < MIN_FACE_COUNT={min_face_count}).[/dim]")
+            rprint(
+                f"  [dim]Skipping {escape(name)} ({eligibility_count} assets"
+                f" < MIN_FACE_COUNT={min_face_count}).[/dim]"
+            )
             continue
 
         # Enforce MAX_AUTO_IMAGES against the tracked file count only.
@@ -386,12 +395,12 @@ def auto_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
         if capacity <= 0:
             if not Config.QUALITY_REPLACEMENT:
                 rprint(
-                    f"  [dim]Skipping {name} (at cap:"
+                    f"  [dim]Skipping {escape(name)} (at cap:"
                     f" {already_uploaded}/{Config.MAX_AUTO_IMAGES}, quality replacement disabled).[/dim]"
                 )
                 continue
             rprint(
-                f"  [cyan]{name}: at cap ({already_uploaded}/{Config.MAX_AUTO_IMAGES}),"
+                f"  [cyan]{escape(name)}: at cap ({already_uploaded}/{Config.MAX_AUTO_IMAGES}),"
                 f" checking for quality improvements...[/cyan]"
             )
             quality_replacement_only = True
@@ -435,7 +444,7 @@ def auto_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
             rprint(f"  [dim]Skipped {skipped} assets already uploaded to Frigate.[/dim]")
 
         if not recent_assets:
-            rprint(f"  [dim]Skipping {name} (0 new images after dedup).[/dim]")
+            rprint(f"  [dim]Skipping {escape(name)} (0 new images after dedup).[/dim]")
             continue
 
         try:
@@ -445,10 +454,10 @@ def auto_configure(people: list[dict], *, dry_run: bool = False) -> list[dict]:
             failed.extend(error.diagnostics)
             continue
         if job is None:
-            rprint(f"  [dim]Skipping {name} (0 images selected).[/dim]")
+            rprint(f"  [dim]Skipping {escape(name)} (0 images selected).[/dim]")
             continue
 
-        rprint(f"  [green]Queued {job['limit']} images for {name}.[/green]")
+        rprint(f"  [green]Queued {job['limit']} images for {escape(name)}.[/green]")
         jobs.append(job)
 
     return _retain_failed_diagnostics(jobs, failed)
@@ -468,7 +477,7 @@ def _show_preview(jobs: list[dict]) -> None:
         dates = sorted(a.get("fileCreatedAt", "")[:10] for a in job["assets"] if a.get("fileCreatedAt"))
         date_range = f"{dates[0]} → {dates[-1]}" if len(dates) >= 2 else (dates[0] if dates else "—")
 
-        table.add_row(name, count, date_range)
+        table.add_row(escape(name), count, escape(date_range))
 
     console.print()
     console.print(table)

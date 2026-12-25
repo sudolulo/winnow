@@ -1,4 +1,4 @@
-"""Identity must be validated before work; replacement trace preserves legacy behavior."""
+"""Identity must be validated before work; a failed replacement deletes nothing."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,10 +23,13 @@ def upload_setup(monkeypatch, tmp_path):
     monkeypatch.setattr(executor, "get_tracked_frigate_file_count", lambda name: 1)
     monkeypatch.setattr(executor, "get_lowest_quality_mapped_file", lambda *a, **k: ("old.jpg", "old", 1.0))
     monkeypatch.setattr(executor, "has_frigate_scores", lambda name: False)
+    monkeypatch.setattr(executor, "get_frigate_person_files", lambda name: ["old.jpg"])
+    monkeypatch.setattr(executor, "find_new_files", lambda name, before: [])
+    monkeypatch.setattr(executor, "get_superseded_files", lambda name: [])
     monkeypatch.setattr(executor, "delete_frigate_person_files", lambda name, files:
                         events.append(("delete", name, files)) or True)
     for name in ("begin_batch", "flush_batch", "remove_frigate_file", "remove_frigate_files_batch",
-                 "mark_uploaded", "mark_rejected", "reconcile_frigate_mappings"):
+                 "mark_uploaded", "mark_rejected", "record_frigate_file", "clear_superseded_files"):
         monkeypatch.setattr(executor, name, lambda *a, _name=name, **k: events.append((_name, a, k)))
     monkeypatch.setattr(executor, "request_same_origin", lambda method, url, **kw:
                         events.append(("post", kw["files"]["file"][0], kw["files"]["file"][1].read()))
@@ -52,24 +55,20 @@ def test_invalid_identity_rejected_before_at_cap_upload(upload_setup, person):
     assert events == [], "invalid identity must not delete, register, or mutate tracker"
 
 
-def test_failed_replacement_retains_legacy_restored_count_trace(upload_setup, monkeypatch):
+def test_failed_replacement_deletes_nothing(upload_setup, monkeypatch):
     executor, events, folder = upload_setup
     (folder / "1.jpg").write_bytes(b"crop-1")
     monkeypatch.setattr(executor, "request_same_origin", lambda method, url, **kw:
                         events.append(("post", kw["files"]["file"][0], kw["files"]["file"][1].read()))
                         or Mock(status_code=503, text="unavailable"))
-    # After the first deletion, the restored effective count makes the next
-    # candidate take the at-cap replacement path, where no target remains.
-    targets = iter([("old.jpg", "old", 1.0), None])
-    monkeypatch.setattr(executor, "get_lowest_quality_mapped_file", lambda *a, **k: next(targets))
     job = {"person": {"name": "Alice", "id": "p1"},
            "asset_map": {"0.jpg": "first", "1.jpg": "second"},
            "score_map": {"0.jpg": 10.0, "1.jpg": 9.0},
            "config": {"quality_replacement": True}}
     executor.upload_to_frigate([job])
     assert [e for e in events if e[0] in ("delete", "post")] == [
-        ("delete", "Alice", ["old.jpg"]),
         ("post", "0.jpg", b"crop-0"), ("post", "0.jpg", b"crop-0"),
+        ("post", "1.jpg", b"crop-1"), ("post", "1.jpg", b"crop-1"),
     ]
     assert not [e for e in events if e[0] in ("mark_uploaded", "mark_rejected")]
 

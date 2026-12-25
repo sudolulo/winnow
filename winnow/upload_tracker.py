@@ -16,6 +16,7 @@ by_person schema (frigate_uploaded_ids.json):
     "frigate_scores": {"immich-id-1": 0.87},                   # Frigate recognition confidence (0-1) pre-upload
     "frigate_files":  {"PersonName-123.webp": "immich-id-1"},  # Frigate filename → asset ID
     "crop_dims":      {"immich-id-1": [640, 480]},             # crop pixel dimensions at upload time
+    "superseded":     ["PersonName-122.webp"],                 # replaced files whose delete is not yet confirmed
     "frigate_count":  42                                       # last known Frigate training image count
   }
 
@@ -181,6 +182,9 @@ def _validate_tracker(data: object) -> None:
                     raise ValueError(f"{key} values must be finite numbers")
             if any(not isinstance(v, str) for v in entry.get("frigate_files", {}).values()):
                 raise ValueError("frigate_files values must be strings")
+            superseded = entry.get("superseded", [])
+            if not isinstance(superseded, list) or not all(isinstance(f, str) for f in superseded):
+                raise ValueError("superseded must be a list of strings")
             if any(not isinstance(v, list) or len(v) != 2 or
                    any(type(n) is not int or n <= 0 for n in v)
                    for v in entry.get("crop_dims", {}).values()):
@@ -311,6 +315,20 @@ def begin_batch(filename: str) -> None:
     except Exception:
         _release_lock()
         raise
+
+
+def checkpoint_batch(filename: str) -> None:
+    """Write an open batch's pending state to disk now, keeping the batch and its lock.
+
+    Used after each accepted upload, so a crash cannot lose track of a file that
+    is already in Frigate. On failure the state stays pending for the next write.
+    """
+    path = _tracker_path(filename)
+    key = str(path)
+    if key in _dirty:
+        _write_to_disk(path, _cache[key])
+        _dirty.discard(key)
+        _batch_writes[key] = 0
 
 
 def flush_batch(filename: str) -> None:
@@ -465,25 +483,44 @@ def mark_rejected(asset_id: str, person_name: str | None = None, *,
 
 
 
-def record_frigate_file(person_name: str, frigate_filename: str, asset_id: str) -> None:
-    """Record a single Frigate filename → asset_id mapping."""
-    record_frigate_files_batch(person_name, {frigate_filename: asset_id})
+def record_frigate_file(
+    person_name: str, frigate_filename: str, asset_id: str, *, supersedes: str | None = None,
+) -> None:
+    """Record a Frigate filename → asset_id mapping.
 
-
-def record_frigate_files_batch(person_name: str, mappings: dict[str, str]) -> None:
-    """Record multiple Frigate filename → asset_id mappings in a single load/save."""
-    if not mappings:
-        return
+    ``supersedes`` names the mapped file this one replaces. It is saved together
+    with the mapping, so an interrupted or failed delete can be finished later.
+    """
     with _locked():
         src = _load(UPLOAD_TRACKER_FILE)
         by_person = dict(src.get("by_person", {}))
         entry = _migrate_entry(by_person.get(person_name, {}))
-        entry["frigate_files"].update(mappings)
+        entry["frigate_files"][frigate_filename] = asset_id
+        if supersedes is not None:
+            entry["superseded"] = [*entry.get("superseded", []), supersedes]
         by_person[person_name] = entry
         data = dict(src)
         data["by_person"] = by_person
         _save(UPLOAD_TRACKER_FILE, data)
-    logger.debug(f"Batch-mapped {len(mappings)} Frigate file(s) for {person_name}")
+    logger.debug("Mapped Frigate file %s for %s", frigate_filename, person_name)
+
+
+def get_superseded_files(person_name: str) -> list[str]:
+    """Mapped files already replaced by a newer upload but not yet confirmed deleted."""
+    entry = _migrate_entry(_load(UPLOAD_TRACKER_FILE).get("by_person", {}).get(person_name, {}))
+    return [f for f in entry.get("superseded", []) if f in entry["frigate_files"]]
+
+
+def clear_superseded_files(person_name: str) -> None:
+    """Keep the person's replaced files after all; they stay mapped."""
+    with _locked():
+        src = _load(UPLOAD_TRACKER_FILE)
+        by_person = dict(src.get("by_person", {}))
+        entry = _migrate_entry(by_person.get(person_name, {}))
+        if entry.pop("superseded", None) is None:
+            return
+        by_person[person_name] = entry
+        _save(UPLOAD_TRACKER_FILE, {**src, "by_person": by_person})
 
 
 def remove_frigate_file(person_name: str, frigate_filename: str) -> None:
@@ -507,6 +544,10 @@ def remove_frigate_files_batch(person_name: str, frigate_filenames: list[str]) -
             asset_id = entry["frigate_files"].pop(fn, None)
             if asset_id is not None and asset_id not in entry["frigate_files"].values():
                 entry["frigate_scores"].pop(asset_id, None)
+        if "superseded" in entry:
+            entry["superseded"] = [f for f in entry["superseded"] if f not in frigate_filenames]
+            if not entry["superseded"]:
+                del entry["superseded"]
         by_person = dict(src.get("by_person", {}))  # copy so assignment does not mutate the cache
         by_person[person_name] = entry
         data = dict(src)

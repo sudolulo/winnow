@@ -6,16 +6,22 @@ Imports InsightFace's face-analysis entry point and onnxruntime exactly as the
 app does, so a wheel built against a runtime the image lacks (for example an
 onnxruntime-gpu that needs libcudart.so.13 on a CUDA 12 image) stops the build
 instead of shipping an image that silently falls back to time-spread selection.
-For the gpu variant the CUDA execution provider must be compiled in and the CUDA
-12 user-space libraries it links against must load through the dynamic linker
-(registered by register-nvidia-libs.sh). The driver's libcuda is not needed, so
-no GPU, model or network is required.
+Each accelerated variant must have its execution provider compiled in: the CPU
+onnxruntime that insightface depends on shares files with the accelerated builds
+and can silently replace them. For the gpu variant the CUDA 12 user-space
+libraries it links against must load through the dynamic linker (registered by
+register-nvidia-libs.sh). The driver's libcuda is not needed, so no GPU, model or
+network is required.
 """
 
 import ctypes
 import sys
 
-REQUIRED_PROVIDER = {"gpu": "CUDAExecutionProvider"}
+REQUIRED_PROVIDER = {
+    "gpu": "CUDAExecutionProvider",
+    "rocm": "ROCMExecutionProvider",
+    "intel": "OpenVINOExecutionProvider",
+}
 REQUIRED_LIBRARIES = {"gpu": ["libcudart.so.12", "libcudnn.so.9", "libcufft.so.11", "libcurand.so.10"]}
 
 

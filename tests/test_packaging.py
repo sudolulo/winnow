@@ -8,6 +8,7 @@ quality workflow's job. Nothing here contacts a network or constructs a model.
 
 import os
 import re
+import struct
 import subprocess
 import sys
 import tomllib
@@ -126,6 +127,10 @@ CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         ("gpu", None, "libcudart.so.13: cannot open shared object file", CUDA12_LIBS, 1),
         ("gpu", CUDA_PROVIDERS, None, [n for n in CUDA12_LIBS if n != "libcudnn.so.9"], 1),
         ("cpu", ["CPUExecutionProvider"], None, [], 0),
+        ("rocm", ["MIGraphXExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"], None, [], 0),
+        ("rocm", ["AzureExecutionProvider", "CPUExecutionProvider"], None, [], 1),
+        ("intel", ["OpenVINOExecutionProvider", "CPUExecutionProvider"], None, [], 0),
+        ("intel", ["AzureExecutionProvider", "CPUExecutionProvider"], None, [], 1),
     ],
 )
 def test_inference_stack_check(tmp_path, variant, providers, ort_error, loadable, code):
@@ -144,6 +149,21 @@ def test_nvidia_required_dirs_match_gpu_extra():
     assert packages == set(REQUIRED_NVIDIA)
     script = REGISTER_NVIDIA.read_text()
     assert "for name in " + " ".join(REQUIRED_NVIDIA) + "; do" in script
+
+
+def test_runtime_image_has_winnow_on_path_and_timezone_data():
+    runtime = DOCKERFILE.read_text().split(" AS runtime\n", 1)[1]
+    assert re.search(r'^ENV PATH="?/app/\.venv/bin:\$\{?PATH', runtime, re.M)
+    assert re.search(r"apt-get install[^&]*\btzdata\b", runtime)
+
+
+def test_default_compose_file_is_scheduled_not_a_restart_loop():
+    from croniter import croniter
+
+    compose = (ROOT / "compose.yml").read_text()
+    assert re.search(r"^    restart: unless-stopped$", compose, re.M)
+    schedules = re.findall(r"^      - CRON_SCHEDULE=(.*?)(?:\s+#.*)?$", compose, re.M)
+    assert len(schedules) == 1 and croniter.is_valid(schedules[0])
 
 
 # ---- NVIDIA linker registration ----------------------------------------------------------
@@ -280,3 +300,24 @@ def test_smoke_guard_blocks_facenalysis_construction(tmp_path):
     )
     assert result.returncode != 0
     assert "FaceAnalysis constructed" in result.stderr
+
+
+def test_rocm_fix_removes_the_cpu_module_and_clears_the_executable_stack(tmp_path):
+    header = bytearray(64)
+    header[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<Q", header, 32, 64)
+    struct.pack_into("<HH", header, 54, 56, 2)
+    load = struct.pack("<II", 1, 5).ljust(56, b"\0")
+    stack = struct.pack("<II", 0x6474E551, 7).ljust(56, b"\0")
+    rocm = tmp_path / "onnxruntime_pybind11_state.so"
+    rocm.write_bytes(bytes(header) + load + stack)
+    cpu = tmp_path / "onnxruntime_pybind11_state.cpython-313-x86_64-linux-gnu.so"
+    cpu.touch()
+
+    script = ROOT / "scripts" / "docker" / "fix-rocm-onnxruntime.py"
+    subprocess.run([sys.executable, str(script), str(tmp_path)], check=True, timeout=30)
+
+    assert not cpu.exists()
+    fixed = rocm.read_bytes()
+    assert struct.unpack_from("<II", fixed, 64) == (1, 5)
+    assert struct.unpack_from("<II", fixed, 120) == (0x6474E551, 6)
