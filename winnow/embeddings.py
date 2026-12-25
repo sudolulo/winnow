@@ -5,6 +5,7 @@ Embedding interface for face diversity selection.
 - Caching: Disk-based cache avoids recomputation on reruns
 """
 
+import ctypes
 import importlib
 import logging
 import os
@@ -102,9 +103,46 @@ def _preload_cuda_libs() -> None:
         logger.warning("Failed to preload CUDA/cuDNN DLLs: %s", e)
 
 
+def _amd_gpu_available() -> bool:
+    """Whether the ROCm runtime sees a GPU.
+
+    onnxruntime-rocm aborts the whole process when there is none, so ask first.
+    """
+    try:
+        count = ctypes.c_int(0)
+        return ctypes.CDLL("libamdhip64.so.6").hipGetDeviceCount(ctypes.byref(count)) == 0 and count.value > 0
+    except (OSError, AttributeError) as e:
+        logger.debug("ROCm runtime unavailable: %s", e)
+        return False
+
+
 # =============================================================================
 # InsightFace (Faces)
 # =============================================================================
+
+
+def _runs_on_cpu(app) -> bool:
+    return all(m.session.get_providers() == ["CPUExecutionProvider"] for m in app.models.values())
+
+
+def _load_on_cpu():
+    """Load the model on the CPU and remember it, or return None."""
+    global _insightface_app, _insightface_loaded
+    insightface_home = os.environ.get("INSIGHTFACE_HOME", os.path.expanduser("~/.insightface"))
+    try:
+        from insightface.app import FaceAnalysis
+
+        t0 = time.time()
+        with _suppress_output():
+            app = FaceAnalysis(name="buffalo_l", root=insightface_home, providers=["CPUExecutionProvider"])
+            app.prepare(ctx_id=-1, det_size=(640, 640))
+    except Exception as e:
+        logger.error("InsightFace CPU fallback failed: %s", e)
+        return None
+    logger.info("InsightFace Buffalo_L: ready on CPU (fallback, %.1fs)", time.time() - t0)
+    _insightface_app = app
+    _insightface_loaded = True
+    return app
 
 
 def get_insightface_app():
@@ -136,8 +174,13 @@ def get_insightface_app():
         else:
             logger.info("InsightFace Buffalo_L: not cached — downloading now (~300 MB)")
 
-        # Get providers, excluding TensorRT to avoid noisy errors
-        providers = [p for p in ort.get_available_providers() if p != "TensorrtExecutionProvider"]
+        # TensorRT and MIGraphX are compiled in, but their libraries are not in the images
+        unused = {"TensorrtExecutionProvider", "MIGraphXExecutionProvider"}
+        providers = [p for p in ort.get_available_providers() if p not in unused]
+        if _is_force_cpu():
+            providers = ["CPUExecutionProvider"]
+        elif "ROCMExecutionProvider" in providers and not _amd_gpu_available():
+            providers.remove("ROCMExecutionProvider")
         logger.debug("ONNX providers available: %s", providers)
 
         gpu_providers = {
@@ -181,6 +224,13 @@ def get_insightface_app():
             app = FaceAnalysis(name="buffalo_l", root=insightface_home, providers=providers)
             app.prepare(ctx_id=ctx_id, det_size=(640, 640))
 
+        # onnxruntime falls back to the CPU without raising when a GPU library or device is missing
+        if ctx_id == 0 and _runs_on_cpu(app):
+            logger.warning(
+                "The GPU could not be used, so InsightFace is running on the CPU. "
+                "Check that the container has access to the GPU."
+            )
+            device_str = "CPU"
         logger.info("InsightFace Buffalo_L: ready on %s (%.1fs)", device_str, time.time() - t0)
         _insightface_app = app
         _insightface_loaded = True
@@ -194,23 +244,8 @@ def get_insightface_app():
         logger.error("Failed to load InsightFace: %s", e)
         if ctx_id == 0:
             logger.warning("InsightFace GPU load failed — retrying on CPU...")
-            try:
-                from insightface.app import FaceAnalysis
-
-                t0 = time.time()
-                with _suppress_output():
-                    app = FaceAnalysis(
-                        name="buffalo_l",
-                        root=insightface_home,
-                        providers=["CPUExecutionProvider"],
-                    )
-                    app.prepare(ctx_id=-1, det_size=(640, 640))
-                logger.info("InsightFace Buffalo_L: ready on CPU (fallback, %.1fs)", time.time() - t0)
-                _insightface_app = app
-                _insightface_loaded = True
-                return _insightface_app
-            except Exception as ex:
-                logger.error("InsightFace CPU fallback failed: %s", ex)
+            if (app := _load_on_cpu()) is not None:
+                return app
         _load_failed_at = time.monotonic()
         return None
 
@@ -256,7 +291,17 @@ def get_face_embedding(
         # Suppress scikit-image FutureWarning from InsightFace's face_align.py
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*estimate.*is deprecated", category=FutureWarning)
-            faces = app.get(img_bgr)
+            try:
+                faces = app.get(img_bgr)
+            except Exception as e:
+                # The model can load and then find the GPU's memory taken by other programs.
+                if not type(e).__module__.startswith("onnxruntime") or _runs_on_cpu(app):
+                    raise
+                logger.warning("Face recognition failed on the GPU, switching to the CPU: %s", e)
+                app = _load_on_cpu()
+                if app is None:
+                    return None
+                faces = app.get(img_bgr)
 
         target = find_target_face(faces, target_box or (0, 0, img_pil.width, img_pil.height))
         return target.embedding if target is not None else None

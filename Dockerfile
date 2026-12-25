@@ -1,6 +1,7 @@
 # ── Base images ───────────────────────────────────────────────────────────────
 #   amd64 + gpu:   NVIDIA CUDA 12.9.2 + cuDNN on Ubuntu 24.04 (highest Ubuntu NVIDIA publishes)
-#   amd64 + rocm:  Ubuntu 26.04 (AMD GPU via ROCm — pass /dev/kfd and /dev/dri)
+#   amd64 + rocm:  Ubuntu 24.04 (AMD GPU via ROCm — pass /dev/kfd and /dev/dri)
+#                  Note: ROCm 6.4, which onnxruntime-rocm links against, has no 26.04 packages
 #   amd64 + intel: Ubuntu 22.04 (Intel Arc / iGPU via OpenVINO — pass /dev/dri)
 #                  Note: intel stays on 22.04 — Intel's GPU repo only publishes for jammy
 #   amd64 + cpu:   Ubuntu 26.04 (CPU-only, ~2 GB smaller image)
@@ -12,7 +13,7 @@
 ARG VARIANT=gpu
 
 FROM --platform=$BUILDPLATFORM nvidia/cuda:12.9.2-cudnn-runtime-ubuntu24.04 AS base-amd64-gpu
-FROM ubuntu:26.04 AS base-amd64-rocm
+FROM ubuntu:24.04 AS base-amd64-rocm
 FROM ubuntu:22.04 AS base-amd64-intel
 FROM ubuntu:26.04 AS base-amd64-cpu
 FROM ubuntu:24.04 AS base-arm64-gpu
@@ -168,6 +169,29 @@ https://repositories.intel.com/graphics/ubuntu jammy flex" \
         && apt-get update \
         && apt-get install -y --no-install-recommends \
                intel-opencl-icd intel-level-zero-gpu level-zero \
+        && apt-get remove -y --autoremove curl gnupg \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# AMD: onnxruntime-rocm bundles no ROCm libraries, and without them it silently
+# runs on the CPU. Stay on ROCm 6.4: 7.x has different library versions. The pin
+# prefers AMD's packages over Ubuntu's own builds of the same names. rocm-smi-lib
+# pulls in Ubuntu's python3, which takes over the /usr/bin/python3 link the venv uses.
+RUN if [ "$VARIANT" = "rocm" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends curl gnupg \
+        && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key \
+           | gpg --dearmor > /usr/share/keyrings/rocm.gpg \
+        && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/rocm.gpg] \
+https://repo.radeon.com/rocm/apt/6.4.4 noble main" \
+           > /etc/apt/sources.list.d/rocm.list \
+        && printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' \
+           > /etc/apt/preferences.d/rocm \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends \
+               hip-runtime-amd hipblas hipfft miopen-hip rocm-smi-lib roctracer \
+        && ln -sf /usr/bin/python3.13 /usr/bin/python3 \
+        && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf && ldconfig \
         && apt-get remove -y --autoremove curl gnupg \
         && rm -rf /var/lib/apt/lists/*; \
     fi
