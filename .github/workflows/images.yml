@@ -49,6 +49,8 @@ jobs:
     strategy:
       # Let the other variants finish, so a rerun repeats only the failed one.
       fail-fast: false
+      # The NVIDIA and AMD builds together fill the runner's disk.
+      max-parallel: 1
       matrix:
         include:
           - id: gpu
