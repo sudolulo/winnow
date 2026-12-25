@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Excluded people are never merged**: `MERGE_DUPLICATE_PEOPLE` ignored `ONLY_PEOPLE` and `SKIP_PEOPLE`.
 - **AMD images use the GPU**: the CPU ONNX Runtime shadowed the ROCm build, and winnow looked for the provider under an old name, so the rocm image ran on the CPU. It also contained no ROCm libraries; it now includes ROCm 6.4, which makes it several GB larger. Without a usable AMD GPU, or with `FORCE_CPU=true`, it runs on the CPU. ROCm and Intel image builds now fail if GPU support is missing. Neither image has been tested on a real AMD or Intel GPU yet.
 - **A silent fallback to the CPU is reported**: when the GPU could not be used, the log still said the model was ready on the GPU.
+- **A full GPU no longer disables face matching**: when the GPU runs out of memory after the model has loaded, winnow switches to the CPU instead of failing on every photo.
 - **A failed face model download is retried** instead of disabling embeddings until restart.
 - **Square brackets in names** no longer break log messages, prompts or summaries.
 - **`docker exec -it winnow winnow` works** without the full path, and spaces or trailing slashes in `IMMICH_URL` are ignored.
