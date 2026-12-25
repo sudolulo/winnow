@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
 ### Changed (upgrade notes)
 
 - **The bundled `compose.yml` now runs on a schedule**: at startup and every Sunday at 3 AM. To run once, remove `CRON_SCHEDULE` and set `restart: "no"`.
@@ -34,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Major dependency upgrades**: InsightFace 2.2, OpenCV 5.1, croniter 8.0.1 and, for the CPU image only, ONNX Runtime 1.32.0. On the InsightFace sample, detections match the previous versions and aligned crops differ by at most 2 of 255 levels.
 - **Frigate scores no longer go missing mid-run**: Frigate discards its face model after every upload or deletion, so later crops lost their score. All of a person's crops are now scored before the first upload, and winnow waits up to two minutes per person if Frigate is still rebuilding.
 - **Several faces assigned to one person is a skip, not a failure**: such photos are still reported as `target_ambiguous` but no longer make the run exit nonzero.
-- **Leaner test suite**: removed tests that pinned workflow and Dockerfile text, tested the workflow checker against its own mutations, or repeated the same contract over many inputs (925 to 692 tests). The real wheel build and smoke stay in the quality gate, which no longer re-checks them through pytest skips. `scripts/benchmark.py` usage now runs it from a checkout (it is not in the image).
+- **Leaner test suite**: removed tests that pinned workflow and Dockerfile text, tested the workflow checker against its own mutations, or repeated the same contract over many inputs. The real wheel build and smoke stay in the quality gate, which no longer re-checks them through pytest skips. `scripts/benchmark.py` usage now runs it from a checkout (it is not in the image).
 - **Release and image publishing run only from protected refs**: pushing a protected `v*` tag creates the release and then its images (`release.yml`), and pushing to the protected `dev` branch publishes the `:dev` images (`docker-publish.yml`). The manual release route is removed. Both use one shared workflow, `images.yml`, which builds each variant once and moves the tags only after every variant has built. No release image is published unless the quality gate and the release succeed.
 - **Release tags are validated and step outputs no longer reach shell source**: the release job rejects any tag that is not `vMAJOR.MINOR.PATCH[-PRERELEASE]`; tag, version, digest and image-tag values now pass through `env:` and are expanded as quoted shell words or array arguments instead of being substituted into `run:` scripts, and the changelog lookup matches the version literally rather than as a regex.
 - **Secret scan pins its scanner and scans full history**: the Gitea secret-scan workflow runs Gitleaks 8.30.1 from a digest-pinned container image over the full git history (`fetch-depth: 0`, redacted output) instead of downloading the release archive in the job.
@@ -57,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A neighbour's face is never used**: when the named person's own face was not detected, another face in the photo could be cropped or embedded. Such photos are now skipped.
 - **Quality checks apply to every selection path**, including people with few photos, time-spread selection and the fallback after a selection error.
 - **Excluded people are never merged**: `MERGE_DUPLICATE_PEOPLE` ignored `ONLY_PEOPLE` and `SKIP_PEOPLE`.
-- **AMD images use the GPU**: the CPU ONNX Runtime shadowed the ROCm build, and winnow looked for the provider under an old name, so the rocm image ran on the CPU. ROCm and Intel image builds now fail if GPU support is missing.
+- **AMD images use the GPU**: the CPU ONNX Runtime shadowed the ROCm build, and winnow looked for the provider under an old name, so the rocm image ran on the CPU. ROCm and Intel image builds now fail if GPU support is missing. Neither image has been tested on a real AMD or Intel GPU yet.
 - **A failed face model download is retried** instead of disabling embeddings until restart.
 - **Square brackets in names** no longer break log messages, prompts or summaries.
 - **`docker exec -it winnow winnow` works** without the full path, and spaces or trailing slashes in `IMMICH_URL` are ignored.
