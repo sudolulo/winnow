@@ -355,6 +355,45 @@ def test_cluster_selection_hard_example_weighting_accepted(monkeypatch):
     assert len(result) == 5
 
 
+# ── outlier removal ────────────────────────────────────────────────────────────
+
+def _faces_like(center, n, seed):
+    """n faces resembling center (cosine similarity to it about 0.75)."""
+    return [center + 0.9 * noise for noise in _unit_embeddings(n, seed=seed)]
+
+
+@pytest.mark.parametrize("limit", [5, 30])
+def test_another_persons_photos_are_never_selected(monkeypatch, limit):
+    """limit 5 goes through the diversity picks, 30 through "return everything"."""
+    from types import SimpleNamespace
+
+    from winnow import diversity
+
+    person, stranger = _unit_embeddings(2, seed=1)
+    vectors = {f"own{i}": e for i, e in enumerate(_faces_like(person, 18, seed=2))}
+    vectors |= {f"wrong{i}": e for i, e in enumerate(_faces_like(stranger, 2, seed=3))}
+    monkeypatch.setattr(diversity, "assess_quality", lambda *a, **k: SimpleNamespace(
+        passed=True, reason="", blur_score=1.0,
+    ))
+    monkeypatch.setattr(diversity, "get_embedding", lambda _img, asset_id, **_: vectors[asset_id])
+    selected = diversity._select_by_embedding(
+        [_asset_with_face(asset_id) for asset_id in vectors], limit, person_id="p1",
+        fetch_fn=lambda _id: Image.new("RGB", (100, 100)),
+    )
+    ids = [asset["id"] for asset in selected]
+    assert len(ids) == min(limit, 18)
+    assert not [asset_id for asset_id in ids if asset_id.startswith("wrong")]
+
+
+@pytest.mark.parametrize("n", [4, 20])
+def test_outlier_removal_keeps_everything_without_a_typical_face(n):
+    """Too few faces, or faces that are all unrelated, say nothing about who is wrong."""
+    from winnow.diversity import _drop_outliers
+
+    candidates = [{"id": str(i)} for i in range(n)]
+    assert _drop_outliers(_unit_embeddings(n), candidates, [None] * n)[1] == candidates
+
+
 # ── face-size filter ───────────────────────────────────────────────────────────
 
 def _passes_size_filter(monkeypatch, face_px, **asset_size):
