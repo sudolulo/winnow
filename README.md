@@ -1,6 +1,6 @@
 # winnow
 
-[![Tests](https://github.com/sudolulo/winnow/actions/workflows/test.yml/badge.svg)](https://github.com/sudolulo/winnow/actions)
+[![Tests](https://git.arch.fyi/flan/winnow/actions/workflows/test.yml/badge.svg?branch=main)](https://git.arch.fyi/flan/winnow/actions)
 
 > **Note:** winnow's approach to training Frigate face recognition is not an officially documented workflow — results may vary.
 
@@ -97,6 +97,8 @@ Use one `DATA_DIR` per service pair; reuse across pairs or mixed old/new writers
 | `:rocm` | amd64 | AMD ROCm · pass `/dev/kfd` + `/dev/dri` |
 | `:intel` | amd64 | Intel Arc / iGPU via OpenVINO · pass `/dev/dri`, set `OPENVINO_DEVICE=GPU` |
 | `:cpu` | amd64 + arm64 | CPU only · ~2 GB smaller · no GPU required |
+
+The same images, with the same tags, are published to `ghcr.io/sudolulo/winnow` and `git.arch.fyi/flan/winnow`. The examples use the first.
 
 ### Quick Start
 
