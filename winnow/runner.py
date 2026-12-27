@@ -8,8 +8,10 @@ One process owns the container lifetime, selected by ``CRON_SCHEDULE``:
   completion time of the previous run (missed slots are skipped, no catch-up).
   Slots are local wall-clock times in ``TZ``; without it the image uses UTC.
 
-Models loaded by a run stay resident for later scheduled runs because every
-run happens in this process. SIGTERM/SIGINT request a cooperative stop: no new
+In scheduled mode, local embedding models are unloaded after each run by
+default (``UNLOAD_MODELS_AFTER_RUN=true``) so idle containers release GPU VRAM
+and RAM; set ``UNLOAD_MODELS_AFTER_RUN=false`` to keep models resident.
+SIGTERM/SIGINT request a cooperative stop: no new
 remote dispatch starts, an already-dispatched request and its local
 bookkeeping complete, and the process exits 143/130.
 
@@ -97,6 +99,13 @@ def _request_stop(stop: threading.Event, signum: int) -> None:
         stop.request(signum)
     else:
         stop.set()
+
+
+def _should_unload_after_run(environ: Mapping[str, str]) -> bool:
+    raw = environ.get("UNLOAD_MODELS_AFTER_RUN")
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("false", "0", "no", "n", "off")
 
 
 def resolve_mode(environ: Mapping[str, str]) -> tuple[str, str | None]:
@@ -225,6 +234,10 @@ def run_container(
             print(f"Error: CRON_SCHEDULE has no next run time ({type(exc).__name__}).", flush=True)
             write("failed")
             return 1
+        if _should_unload_after_run(environ):
+            from .embeddings import unload_embedding_model
+
+            unload_embedding_model()
         write("idle", next_slot)
         print(f"Next run: {next_run:%Y-%m-%d %H:%M:%S %Z}", flush=True)
         while not stop.is_set() and clock() < next_slot:
@@ -576,6 +589,13 @@ def health_main() -> int:
 
 
 def _check_models() -> None:
+    from .embeddings import _get_immich_ml_model, _get_immich_ml_url, get_embedding_backend
+
+    if get_embedding_backend() == "immich-ml":
+        url = _get_immich_ml_url()
+        model = _get_immich_ml_model()
+        print(f"  Using remote Immich ML embeddings ({url or 'unset'}, model={model})", flush=True)
+        return
     insightface_home = os.environ.get("INSIGHTFACE_HOME", "/models/.insightface")
     if not os.path.exists(os.path.join(insightface_home, "models", "buffalo_l")):
         print("  InsightFace Buffalo_L not found — will download on first run", flush=True)
@@ -639,7 +659,7 @@ def main() -> int:
     environ = dict(os.environ)
     # Imported once: models loaded by a run stay resident for later runs.
     from . import cli
-    from .config import ConfigError, _getenv_bool, check_boolean_settings
+    from .config import ConfigError, _getenv_bool, check_boolean_settings, parse_embedding_backend
 
     cli.load_environment()
     if os.environ.get("TRACE_CROP_SIZE", "").strip() and resolve_mode(environ)[0] != "manual":
@@ -649,6 +669,7 @@ def main() -> int:
         return cli.main()
     try:
         check_boolean_settings()
+        parse_embedding_backend(os.getenv("EMBEDDING_BACKEND"))
     except ConfigError as exc:
         print(f"Configuration Error: {exc}", flush=True)
         return 1

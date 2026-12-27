@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Remote Immich ML embedding backend (`EMBEDDING_BACKEND`, `IMMICH_ML_URL`, `IMMICH_ML_MODEL`, `IMMICH_ML_TIMEOUT`)**: reuse an existing Immich Machine Learning container's `buffalo_l` model over `POST /predict` so winnow runs with zero local GPU VRAM and minimal RAM (no local InsightFace/ONNX weights loaded).
+- **Idle model unloading (`UNLOAD_MODELS_AFTER_RUN`, default `true`)**: scheduled runs now release local InsightFace models and HTTP sessions before entering the idle wait between cron slots.
+
+### Changed
+
+- **Smaller local InsightFace footprint**: local `FaceAnalysis` loads only `allowed_modules=["detection", "recognition"]`, skipping unused `2d106det`, `1k3d68`, and `genderage` ONNX models (~40% less local RAM/VRAM).
+
 ## [0.7.0] - 2026-12-25
 
 ### Changed (upgrade notes)

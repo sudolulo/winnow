@@ -1,27 +1,39 @@
 """
 Embedding interface for face diversity selection.
 
-- Faces: InsightFace (ArcFace/Buffalo_L) — or reuse from Immich
+- Faces: local InsightFace (ArcFace/Buffalo_L, detection+recognition only)
+  or remote Immich ML (POST /predict), reusing the model Immich already runs
 - Caching: Disk-based cache avoids recomputation on reruns
 """
 
 import ctypes
+import gc
 import importlib
+import io
+import json
 import logging
 import os
+import threading
 import time
 import warnings
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
+import requests
 from PIL import Image
 
 from .cache import get_cache
-from .config import _getenv_bool
+from .config import _getenv_bool, _getenv_positive_int, clean_url, parse_embedding_backend
+from .http import request_same_origin
 
 logger = logging.getLogger(__name__)
+
+# Winnow only uses 5-point landmarks/boxes (detection) and ArcFace vectors (recognition).
+# Skipping 2d106det, 1k3d68, and genderage cuts local ONNX memory/VRAM by ~40%.
+_INSIGHTFACE_MODULES = ["detection", "recognition"]
 
 
 @contextmanager
@@ -74,15 +86,61 @@ def _suppress_output():
 _insightface_app = None
 _insightface_loaded = False
 
-# time.monotonic() of the last failed load, or None. Callers load once per person,
-# so this wait keeps an offline host from repeating the download for each of them.
+# Remote Immich ML state
+_immich_ml_ready = False
+_immich_ml_session: requests.Session | None = None
+_immich_ml_session_lock = threading.Lock()
+
+# time.monotonic() of the last failed load/probe, or None. Callers load once per person,
+# so this wait keeps an offline host from repeating the download or probe for each of them.
 _load_failed_at = None
 _LOAD_RETRY_SECONDS = 600
+
+
+@dataclass(slots=True)
+class _RemoteFace:
+    bbox: tuple[float, float, float, float]
+    embedding: np.ndarray
 
 
 def _is_force_cpu() -> bool:
     """Check if CPU mode is forced via environment variable."""
     return _getenv_bool("FORCE_CPU", False)
+
+
+def _get_immich_ml_url() -> str:
+    return clean_url(os.getenv("IMMICH_ML_URL"))
+
+
+def _get_immich_ml_model() -> str:
+    return (os.getenv("IMMICH_ML_MODEL") or "buffalo_l").strip() or "buffalo_l"
+
+
+def _get_immich_ml_timeout() -> int:
+    return _getenv_positive_int("IMMICH_ML_TIMEOUT", 30)
+
+
+def get_embedding_backend() -> str:
+    """Resolve the active embedding backend: 'immich-ml' or 'local'."""
+    configured = parse_embedding_backend(os.getenv("EMBEDDING_BACKEND"))
+    if configured == "immich-ml":
+        return "immich-ml"
+    if configured == "local":
+        return "local"
+    return "immich-ml" if _get_immich_ml_url() else "local"
+
+
+def using_local_embeddings() -> bool:
+    """True when embeddings run locally with InsightFace rather than remote Immich ML."""
+    return get_embedding_backend() == "local"
+
+
+def _get_immich_ml_session() -> requests.Session:
+    global _immich_ml_session
+    with _immich_ml_session_lock:
+        if _immich_ml_session is None:
+            _immich_ml_session = requests.Session()
+        return _immich_ml_session
 
 
 def _preload_cuda_libs() -> None:
@@ -117,7 +175,7 @@ def _amd_gpu_available() -> bool:
 
 
 # =============================================================================
-# InsightFace (Faces)
+# InsightFace (Local Faces)
 # =============================================================================
 
 
@@ -134,7 +192,12 @@ def _load_on_cpu():
 
         t0 = time.time()
         with _suppress_output():
-            app = FaceAnalysis(name="buffalo_l", root=insightface_home, providers=["CPUExecutionProvider"])
+            app = FaceAnalysis(
+                name="buffalo_l",
+                root=insightface_home,
+                allowed_modules=_INSIGHTFACE_MODULES,
+                providers=["CPUExecutionProvider"],
+            )
             app.prepare(ctx_id=-1, det_size=(640, 640))
     except Exception as e:
         logger.error("InsightFace CPU fallback failed: %s", e)
@@ -221,7 +284,12 @@ def get_insightface_app():
 
         t0 = time.time()
         with _suppress_output():
-            app = FaceAnalysis(name="buffalo_l", root=insightface_home, providers=providers)
+            app = FaceAnalysis(
+                name="buffalo_l",
+                root=insightface_home,
+                allowed_modules=_INSIGHTFACE_MODULES,
+                providers=providers,
+            )
             app.prepare(ctx_id=ctx_id, det_size=(640, 640))
 
         # onnxruntime falls back to the CPU without raising when a GPU library or device is missing
@@ -248,6 +316,124 @@ def get_insightface_app():
                 return app
         _load_failed_at = time.monotonic()
         return None
+
+
+# =============================================================================
+# Immich ML (Remote Faces)
+# =============================================================================
+
+
+def _ping_immich_ml() -> bool:
+    """Verify Immich ML reachability via GET /ping."""
+    global _immich_ml_ready, _load_failed_at
+    if _immich_ml_ready:
+        return True
+    if _load_failed_at is not None and time.monotonic() - _load_failed_at < _LOAD_RETRY_SECONDS:
+        return False
+
+    url = _get_immich_ml_url()
+    if not url:
+        logger.error("EMBEDDING_BACKEND=immich-ml requires IMMICH_ML_URL to be set")
+        _load_failed_at = time.monotonic()
+        return False
+
+    model = _get_immich_ml_model()
+    timeout = min(_get_immich_ml_timeout(), 10)
+    try:
+        response = request_same_origin(
+            "GET",
+            f"{url}/ping",
+            origin=url,
+            session=_get_immich_ml_session(),
+            timeout=timeout,
+        )
+        try:
+            response.raise_for_status()
+        finally:
+            response.close()
+    except Exception as e:
+        logger.error("Failed to connect to Immich ML at %s: %s", url, e)
+        _load_failed_at = time.monotonic()
+        return False
+
+    logger.info("Immich ML: connected at %s (model=%s)", url, model)
+    _immich_ml_ready = True
+    _load_failed_at = None
+    return True
+
+
+def _parse_immich_ml_faces(payload: object) -> list[_RemoteFace]:
+    if not isinstance(payload, dict):
+        return []
+    raw_faces = payload.get("facial-recognition")
+    if not isinstance(raw_faces, list):
+        return []
+
+    parsed: list[_RemoteFace] = []
+    for item in raw_faces:
+        if not isinstance(item, dict):
+            continue
+        box = item.get("boundingBox")
+        raw_emb = item.get("embedding")
+        if not isinstance(box, dict) or raw_emb is None:
+            continue
+        try:
+            coords = (float(box["x1"]), float(box["y1"]), float(box["x2"]), float(box["y2"]))
+            if isinstance(raw_emb, str):
+                raw_emb = json.loads(raw_emb)
+            vec = np.asarray(raw_emb, dtype=np.float32)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if vec.ndim != 1 or vec.size == 0 or not np.all(np.isfinite(vec)):
+            continue
+        parsed.append(_RemoteFace(bbox=coords, embedding=vec))
+    return parsed
+
+
+def _get_immich_ml_face_embedding(
+    img_pil: Image.Image,
+    target_box: tuple[float, float, float, float] | None = None,
+) -> np.ndarray | None:
+    """Request face detection + recognition embeddings from Immich ML /predict."""
+    if _load_failed_at is not None and not _immich_ml_ready:
+        return None
+    url = _get_immich_ml_url()
+    if not url:
+        return None
+
+    model = _get_immich_ml_model()
+    timeout = _get_immich_ml_timeout()
+    entries = {
+        "facial-recognition": {
+            "detection": {"modelName": model, "options": {"minScore": 0.5}},
+            "recognition": {"modelName": model},
+        }
+    }
+
+    try:
+        buf = io.BytesIO()
+        img_pil.convert("RGB").save(buf, format="JPEG", quality=95)
+        response = request_same_origin(
+            "POST",
+            f"{url}/predict",
+            origin=url,
+            session=_get_immich_ml_session(),
+            data={"entries": json.dumps(entries)},
+            files={"image": ("face.jpg", buf.getvalue(), "image/jpeg")},
+            timeout=timeout,
+        )
+        try:
+            response.raise_for_status()
+            payload = response.json()
+        finally:
+            response.close()
+    except Exception as e:
+        logger.error("Error getting face embedding from Immich ML: %s", e)
+        return None
+
+    faces = _parse_immich_ml_faces(payload)
+    target = find_target_face(faces, target_box or (0, 0, img_pil.width, img_pil.height))
+    return target.embedding if target is not None else None
 
 
 # Detectors draw boxes differently: a box half as wide and high around the same face
@@ -278,6 +464,9 @@ def get_face_embedding(
 
     Returns None when no detected face overlaps the box, never another face's embedding.
     """
+    if get_embedding_backend() == "immich-ml":
+        return _get_immich_ml_face_embedding(img_pil, target_box)
+
     # After a failed load only an explicit load retries, not every photo.
     app = None if _load_failed_at is not None and not _insightface_loaded else get_insightface_app()
     if not app:
@@ -358,22 +547,60 @@ def _is_module_available(module_name: str) -> bool:
 
 
 def is_embedding_available(*, load: bool = False) -> bool:
-    """Check if InsightFace is available.
+    """Check if face embeddings are available via the configured backend.
 
-    By default this performs a lightweight import-check only (no model loading).
-    Pass ``load=True`` to actually load the model (expensive, ~300 MB).
+    By default this performs a lightweight check only (no model load or network call).
+    Pass ``load=True`` to actually load InsightFace or probe Immich ML.
     """
+    if get_embedding_backend() == "immich-ml":
+        if not _get_immich_ml_url():
+            return False
+        if load:
+            return _ping_immich_ml()
+        return True
     if load:
         return get_insightface_app() is not None
     return _is_module_available("insightface") and _is_module_available("onnxruntime")
 
 
 def is_embedding_loaded() -> bool:
-    """True only when the InsightFace singleton is already resident; never loads it."""
+    """True only when the active backend is already resident/ready; never loads or probes."""
+    if get_embedding_backend() == "immich-ml":
+        return _immich_ml_ready
     return _insightface_loaded and _insightface_app is not None
 
 
 def load_embedding_model() -> bool:
-    """Explicitly load InsightFace. Returns True if the model loaded successfully."""
+    """Explicitly initialize the active embedding backend. Returns True on success."""
+    if get_embedding_backend() == "immich-ml":
+        return _ping_immich_ml()
     return get_insightface_app() is not None
 
+
+def unload_embedding_model() -> bool:
+    """Release resident local models and remote HTTP sessions to free RAM/VRAM while idle."""
+    global _insightface_app, _insightface_loaded, _load_failed_at, _immich_ml_ready, _immich_ml_session
+    released = False
+
+    if _insightface_app is not None or _insightface_loaded:
+        released = _insightface_app is not None
+        _insightface_app = None
+        _insightface_loaded = False
+
+    if _immich_ml_ready:
+        _immich_ml_ready = False
+
+    with _immich_ml_session_lock:
+        if _immich_ml_session is not None:
+            try:
+                _immich_ml_session.close()
+            except Exception:
+                pass
+            _immich_ml_session = None
+
+    _load_failed_at = None
+
+    if released:
+        gc.collect()
+        logger.info("Unloaded InsightFace model to free memory while idle")
+    return released

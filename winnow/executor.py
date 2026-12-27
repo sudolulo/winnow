@@ -215,12 +215,18 @@ def _execute_jobs(jobs: list[dict], outcome: RunOutcome) -> None:
     # is just a singleton lookup — no load cost.
     insightface_app = None
     if Config.ENABLE_FACE_ALIGNMENT:
-        try:
-            from .embeddings import get_insightface_app
+        from .embeddings import get_insightface_app, using_local_embeddings
 
-            insightface_app = get_insightface_app()
-        except Exception as e:
-            logger.debug("InsightFace unavailable for crop alignment: %s", e)
+        if using_local_embeddings():
+            try:
+                insightface_app = get_insightface_app()
+            except Exception as e:
+                logger.debug("InsightFace unavailable for crop alignment: %s", e)
+        else:
+            logger.info(
+                "Skipping local InsightFace crop alignment (EMBEDDING_BACKEND=immich-ml); "
+                "using bounding-box crops with margin."
+            )
 
     with Progress(
         SpinnerColumn(),

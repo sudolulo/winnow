@@ -1002,3 +1002,16 @@ def test_only_a_missing_face_permanently_rejects_the_photo(traced_upload, status
     assert (("reject", "a") in traced_upload.trace) is permanent
     ((_, _, result, _),) = _assets(run)
     assert result == ("permanent_rejection" if permanent else "retryable_failure")
+
+
+def test_execute_jobs_skips_local_alignment_model_when_using_immich_ml(staging_fixture, monkeypatch):
+    from winnow import embeddings
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "immich-ml")
+    monkeypatch.setenv("IMMICH_ML_URL", "http://immich-ml.test:3003")
+    monkeypatch.setattr(embeddings, "get_insightface_app", lambda: pytest.fail("must not load local InsightFace"))
+    monkeypatch.setattr(executor, "enrich_asset_with_face_data", lambda asset, person: asset)
+    monkeypatch.setattr(executor, "fetch_full_image", lambda asset_id: SimpleNamespace(close=lambda: None))
+    job = {"person": {"name": "Alice", "id": "p"}, "assets": [{"id": "a"}], "limit": 1}
+    executor.execute_jobs([job])
+    assert (staging_fixture.root / "Alice" / "0.jpg").exists()
