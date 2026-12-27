@@ -140,9 +140,11 @@ class EmbeddingCache:
     def __init__(self, cache_dir: str = ".if_cache") -> None:
         self.cache_dir = cache_dir
         self._ensured = False
+        immich_ml_model = (os.getenv("IMMICH_ML_MODEL") or "buffalo_l").strip() or "buffalo_l"
         self._model_versions = {
             **MODEL_VERSIONS,
             "insightface": _insightface_model_fingerprint(),
+            "immich-ml": f"immich_ml_{immich_ml_model}_v1",
         }
 
     def _ensure_dir(self) -> None:

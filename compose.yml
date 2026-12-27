@@ -44,6 +44,11 @@ services:
       # - MAX_AUTO_IMAGES=5           # Max winnow-managed images per person in Frigate (default: 5)
 
       # ── Caching & Models ──────────────────────────────────────────────────
+      # - EMBEDDING_BACKEND=auto      # auto (uses immich-ml when IMMICH_ML_URL is set) | local | immich-ml
+      # - IMMICH_ML_URL=http://immich_machine_learning:3003  # Reuse Immich ML (no local GPU/model needed)
+      # - IMMICH_ML_MODEL=buffalo_l   # Model name requested from Immich ML (default: buffalo_l)
+      # - IMMICH_ML_TIMEOUT=30        # Timeout in seconds for Immich ML requests (default: 30)
+      # - UNLOAD_MODELS_AFTER_RUN=true # Release local models between scheduled runs (default: true)
       # - FORCE_CPU=true              # Disable GPU, fall back to CPU
       # - OPENVINO_DEVICE=GPU         # Intel variant only: use Arc/iGPU instead of CPU (default: CPU)
       # - ENABLE_CACHE=false          # Currently no effect: embedding cache is bypassed
