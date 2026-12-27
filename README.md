@@ -272,6 +272,11 @@ These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `EMBEDDING_BACKEND` | `auto` | Face embedding backend: `auto` (uses `immich-ml` when `IMMICH_ML_URL` is set, otherwise `local`), `local`, or `immich-ml` |
+| `IMMICH_ML_URL` | *(unset)* | Base URL of an existing Immich Machine Learning container (e.g. `http://immich_machine_learning:3003`). Reuses Immich's `buffalo_l` model with zero local GPU VRAM or ONNX model RAM; use the `:cpu` image without GPU passthrough |
+| `IMMICH_ML_MODEL` | `buffalo_l` | Facial-recognition model name sent to Immich ML `/predict` |
+| `IMMICH_ML_TIMEOUT` | `30` | Timeout in seconds for Immich ML `/predict` requests |
+| `UNLOAD_MODELS_AFTER_RUN` | `true` | Unload local InsightFace models after each scheduled run so idle containers release RAM and GPU VRAM |
 | `FORCE_CPU` | `false` | Disable GPU — fall back to CPU for all inference |
 | `OPENVINO_DEVICE` | `CPU` | Intel variant only: set `GPU` to use Arc or iGPU; default runs on CPU |
 | `ENABLE_CACHE` | `true` | Currently has no effect: the embedding cache is bypassed and embeddings are recomputed each run (see the cache note under [Exit status and dry run](#exit-status-and-dry-run)) |

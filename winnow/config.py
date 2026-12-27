@@ -16,8 +16,11 @@ _LEGACY_CONFIG_FILE = Path(".immich_config.json")  # pre-v0.6: lived in process 
 # and DRY_RUN decide whether a run makes permanent changes, so a typo is never guessed.
 _BOOLEAN_SETTINGS = (
     "AUTO_MODE", "DRY_RUN", "ENABLE_CACHE", "ENABLE_FACE_ALIGNMENT", "ENABLE_FRIGATE_SCORES", "FORCE_CPU",
-    "MERGE_DUPLICATE_PEOPLE", "QUALITY_REPLACEMENT", "RETRY_REJECTED", "USE_FULL_RESOLUTION", "VERBOSE",
+    "MERGE_DUPLICATE_PEOPLE", "QUALITY_REPLACEMENT", "RETRY_REJECTED", "UNLOAD_MODELS_AFTER_RUN",
+    "USE_FULL_RESOLUTION", "VERBOSE",
 )
+
+_EMBEDDING_BACKENDS = ("auto", "local", "immich-ml")
 
 
 class ConfigError(ValueError):
@@ -100,6 +103,15 @@ def check_boolean_settings() -> None:
         _getenv_bool(name, False)
 
 
+def parse_embedding_backend(raw: str | None) -> str:
+    """Validate EMBEDDING_BACKEND (auto | local | immich-ml)."""
+    value = (raw or "").strip().lower() or "auto"
+    if value not in _EMBEDDING_BACKENDS:
+        allowed = ", ".join(_EMBEDDING_BACKENDS)
+        raise ConfigError(f"EMBEDDING_BACKEND={raw!r} is not valid. Use one of: {allowed}.")
+    return value
+
+
 def clean_url(raw: str | None) -> str:
     """Return a base URL without surrounding whitespace or trailing slashes ('' if unset)."""
     return (raw or "").strip().rstrip("/")
@@ -144,6 +156,13 @@ class _Config:
     MAX_MEDIA_BYTES: int
     MAX_IMAGE_PIXELS: int
     MAX_IMAGE_DIMENSION: int
+
+    # Embedding backend and model residency
+    EMBEDDING_BACKEND: str
+    IMMICH_ML_URL: str
+    IMMICH_ML_MODEL: str
+    IMMICH_ML_TIMEOUT: int
+    UNLOAD_MODELS_AFTER_RUN: bool
 
     def __new__(cls) -> "_Config":
         if cls._instance is None:
@@ -203,6 +222,11 @@ class _Config:
         self.USE_FULL_RESOLUTION = _getenv_bool("USE_FULL_RESOLUTION", True)
         self.ENABLE_FACE_ALIGNMENT = _getenv_bool("ENABLE_FACE_ALIGNMENT", True)
         self.ENABLE_CACHE = _getenv_bool("ENABLE_CACHE", True)
+        self.EMBEDDING_BACKEND = parse_embedding_backend(os.getenv("EMBEDDING_BACKEND"))
+        self.IMMICH_ML_URL = clean_url(os.getenv("IMMICH_ML_URL"))
+        self.IMMICH_ML_MODEL = (os.getenv("IMMICH_ML_MODEL") or "buffalo_l").strip() or "buffalo_l"
+        self.IMMICH_ML_TIMEOUT = _getenv_positive_int("IMMICH_ML_TIMEOUT", 30)
+        self.UNLOAD_MODELS_AFTER_RUN = _getenv_bool("UNLOAD_MODELS_AFTER_RUN", True)
         _data_dir = os.getenv("DATA_DIR")
         _cache_dir_legacy = os.getenv("CACHE_DIR")
         if _data_dir:
