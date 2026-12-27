@@ -5,7 +5,7 @@ services:
     image: ghcr.io/sudolulo/winnow:latest
     container_name: winnow
     # Only variables listed here reach the container. A .env file next to this
-    # one only fills in ${...} values; to set anything else, uncomment it below.
+    # one only fills in ${...} values; to set anything else, uncomment or add it below.
     environment:
       # ── Required ──────────────────────────────────────────────────────────
       - IMMICH_URL=${IMMICH_URL}
@@ -19,9 +19,9 @@ services:
       # Set AUTO_MODE=true to force auto mode in an interactive terminal.
       # To run interactively: docker exec -it winnow winnow
       # - VERBOSE=true                # DEBUG messages on the console and in winnow.log
-      # STRATEGY: auto = objective diversity (recommended), standard = 30 imgs, broad = 100 imgs
+      # STRATEGY: adaptive = embedding diversity (recommended), standard = 30 imgs, broad = 100 imgs
       # MAX_AUTO_IMAGES (default 5) caps every strategy and LIMIT.
-      - STRATEGY=auto
+      - STRATEGY=adaptive
       # - LIMIT=50                    # Custom image count; overrides STRATEGY preset
 
       # ── People Filtering ──────────────────────────────────────────────────
@@ -34,7 +34,7 @@ services:
       # ── Image Quality ─────────────────────────────────────────────────────
       # - MIN_FACE_WIDTH=90           # Minimum face width in pixels (default: 90)
       # - FACE_MARGIN=0.15            # Padding around face crop as fraction (default: 0.15)
-      # - ENABLE_FACE_ALIGNMENT=true  # Align face before cropping (default: true)
+      # - ENABLE_FACE_ALIGNMENT=true  # Align face before cropping (default: true; no effect with immich-ml)
       # - USE_FULL_RESOLUTION=true    # Use full-res images vs thumbnails (default: true)
       # - MAX_MEDIA_BYTES=67108864    # Positive response byte cap (64 MiB)
       # - MAX_IMAGE_PIXELS=40000000   # Positive image pixel cap
@@ -56,9 +56,9 @@ services:
       - INSIGHTFACE_HOME=/models/.insightface
 
       # ── Tracker overrides (one-shot, remove after use) ────────────────────
-      # - DRY_RUN=true                # Preview selection without downloading/uploading
+      # - DRY_RUN=true                # Preview selection; changes nothing, may download preview images
       # - RETRY_REJECTED=true         # Re-attempt previously rejected images
-      # - RESET_PERSON=John           # Clear uploaded+rejected history for one person
+      # - RESET_PERSON=John           # Clear history and delete winnow's Frigate files for one person (* = all)
 
       # ── Scheduling ────────────────────────────────────────────────────────
       # CRON_SCHEDULE controls container lifetime:
