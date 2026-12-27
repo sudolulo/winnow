@@ -12,7 +12,7 @@ from rich.table import Table
 
 from .config import Config, _getenv_bool, _getenv_int, _getenv_optional_int
 from .diversity import select_diverse_assets
-from .embeddings import is_embedding_available, is_embedding_loaded, load_embedding_model
+from .embeddings import is_embedding_available, is_embedding_loaded, load_embedding_model, using_local_embeddings
 from .frigate_api import _get_frigate_url, get_frigate_face_counts
 from .http import check_stop
 from .identity import instance_key
@@ -136,7 +136,8 @@ def _perform_selection(
     Per-asset target failures are appended to the caller-owned ``diagnostics``.
     """
     if selection_mode == "smart":
-        rprint("\n[cyan]Using InsightFace (face embeddings) for diversity analysis...[/cyan]")
+        backend_label = "InsightFace" if using_local_embeddings() else "Immich ML (remote)"
+        rprint(f"\n[cyan]Using {backend_label} (face embeddings) for diversity analysis...[/cyan]")
 
         check_stop()  # no model load after a stop
         load_embedding_model()

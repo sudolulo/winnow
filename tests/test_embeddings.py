@@ -52,6 +52,7 @@ def loader(monkeypatch):
                 state.loads.append(None)
                 raise state.error
             state.requested = kwargs["providers"]
+            state.allowed_modules = kwargs.get("allowed_modules")
             session = types.SimpleNamespace(get_providers=lambda used=state.requested: state.active or used)
             self.models = {"recognition": types.SimpleNamespace(session=session)}
 
@@ -75,6 +76,9 @@ def loader(monkeypatch):
     monkeypatch.setattr(embeddings, "_load_failed_at", None, raising=False)
     monkeypatch.setattr(embeddings.time, "monotonic", lambda: state.now)
     monkeypatch.delenv("FORCE_CPU", raising=False)
+    monkeypatch.delenv("EMBEDDING_BACKEND", raising=False)
+    monkeypatch.delenv("IMMICH_ML_URL", raising=False)
+    monkeypatch.setattr(embeddings, "_immich_ml_ready", False)
     return state
 
 
@@ -152,3 +156,127 @@ def test_silent_fallback_to_the_cpu_is_reported(loader, caplog):
         assert embeddings.load_embedding_model()
     assert "The GPU could not be used" in caplog.text
     assert "ready on CPU" in caplog.text
+
+
+def test_local_loader_restricts_insightface_to_detection_and_recognition(loader):
+    assert embeddings.load_embedding_model()
+    assert loader.allowed_modules == ["detection", "recognition"]
+
+
+def test_unload_embedding_model_clears_resident_app(loader):
+    assert embeddings.load_embedding_model()
+    assert embeddings.is_embedding_loaded()
+    assert embeddings.unload_embedding_model() is True
+    assert not embeddings.is_embedding_loaded()
+    assert embeddings.unload_embedding_model() is False
+
+
+def test_embedding_backend_resolution(monkeypatch):
+    from winnow.config import ConfigError
+
+    monkeypatch.delenv("EMBEDDING_BACKEND", raising=False)
+    monkeypatch.delenv("IMMICH_ML_URL", raising=False)
+    assert embeddings.get_embedding_backend() == "local"
+    assert embeddings.using_local_embeddings() is True
+
+    monkeypatch.setenv("IMMICH_ML_URL", "http://immich-ml:3003/")
+    assert embeddings.get_embedding_backend() == "immich-ml"
+    assert embeddings.using_local_embeddings() is False
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "local")
+    assert embeddings.get_embedding_backend() == "local"
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "immich-ml")
+    monkeypatch.delenv("IMMICH_ML_URL", raising=False)
+    assert embeddings.get_embedding_backend() == "immich-ml"
+    assert embeddings.is_embedding_available() is False
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "bogus")
+    with pytest.raises(ConfigError):
+        embeddings.get_embedding_backend()
+
+
+@pytest.mark.parametrize("as_json_string", [False, True])
+def test_immich_ml_predict_parses_embeddings_and_matches_target_box(monkeypatch, as_json_string):
+    import json
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "immich-ml")
+    monkeypatch.setenv("IMMICH_ML_URL", "http://immich-ml.test:3003")
+    monkeypatch.setenv("IMMICH_ML_MODEL", "buffalo_l")
+    monkeypatch.setattr(embeddings, "_immich_ml_ready", False)
+    monkeypatch.setattr(embeddings, "_load_failed_at", None)
+    monkeypatch.setattr(embeddings, "get_insightface_app", lambda: pytest.fail("must not load local InsightFace"))
+
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code=200, payload=None):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._payload
+
+        def close(self):
+            pass
+
+    vec_target = [0.25, 0.75, -0.5]
+    vec_other = [0.9, 0.1, 0.0]
+
+    def fake_request(method, url, *, origin, **kwargs):
+        calls.append((method, url, origin, kwargs))
+        if url.endswith("/ping"):
+            return FakeResponse(200, {"res": "pong"})
+        assert url.endswith("/predict")
+        entries = json.loads(kwargs["data"]["entries"])
+        assert entries["facial-recognition"]["detection"]["modelName"] == "buffalo_l"
+        assert entries["facial-recognition"]["recognition"]["modelName"] == "buffalo_l"
+        return FakeResponse(
+            200,
+            {
+                "facial-recognition": [
+                    {
+                        "boundingBox": {"x1": 85, "y1": 20, "x2": 145, "y2": 80},
+                        "embedding": json.dumps(vec_other) if as_json_string else vec_other,
+                        "score": 0.91,
+                    },
+                    {
+                        "boundingBox": {"x1": 20, "y1": 20, "x2": 80, "y2": 80},
+                        "embedding": json.dumps(vec_target) if as_json_string else vec_target,
+                        "score": 0.95,
+                    },
+                ]
+            },
+        )
+
+    monkeypatch.setattr(embeddings, "request_same_origin", fake_request)
+    assert embeddings.is_embedding_available() is True
+    assert embeddings.is_embedding_loaded() is False
+    assert embeddings.load_embedding_model() is True
+    assert embeddings.is_embedding_loaded() is True
+
+    image = Image.new("RGB", (150, 100))
+    got = embeddings.get_face_embedding(image, (20, 20, 80, 80))
+    assert got is not None
+    assert got.dtype == np.float32
+    np.testing.assert_allclose(got, np.array(vec_target, dtype=np.float32))
+    assert calls[0][1] == "http://immich-ml.test:3003/ping"
+    assert calls[1][1] == "http://immich-ml.test:3003/predict"
+    embeddings.unload_embedding_model()
+    assert embeddings.is_embedding_loaded() is False
+
+
+def test_immich_ml_missing_url_fails_closed_without_local_load(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_BACKEND", "immich-ml")
+    monkeypatch.delenv("IMMICH_ML_URL", raising=False)
+    monkeypatch.setattr(embeddings, "_immich_ml_ready", False)
+    monkeypatch.setattr(embeddings, "_load_failed_at", None)
+    monkeypatch.setattr(embeddings, "get_insightface_app", lambda: pytest.fail("must not load local InsightFace"))
+
+    assert embeddings.is_embedding_available() is False
+    assert embeddings.load_embedding_model() is False
+    assert embeddings.get_face_embedding(Image.new("RGB", (32, 32))) is None

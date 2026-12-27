@@ -845,3 +845,52 @@ def test_main_rejects_a_boolean_typo_before_running(runner_main, monkeypatch, ca
     monkeypatch.setattr(runner, "run_container", lambda **k: pytest.fail("scheduled with an unclear DRY_RUN"))
     assert runner.main() == 1
     assert "DRY_RUN='ture'" in capsys.readouterr().out
+
+
+
+def test_scheduled_run_unloads_models_before_idle_by_default(monkeypatch):
+    from winnow import embeddings, runner
+
+    unloaded = []
+    monkeypatch.setattr(embeddings, "unload_embedding_model", lambda: unloaded.append(True) or True)
+    stop = runner.StopEvent()
+
+    def run(_stop):
+        return _ok()
+
+    def stop_on_first_wait(_seconds):
+        stop.request()
+
+    code, _, _ = _container({"CRON_SCHEDULE": "0 3 * * 0"}, run, wait=stop_on_first_wait, stop=stop)
+    assert code == 143
+    assert unloaded == [True]
+
+
+def test_scheduled_run_keeps_models_when_unload_disabled(monkeypatch):
+    from winnow import embeddings, runner
+
+    unloaded = []
+    monkeypatch.setattr(embeddings, "unload_embedding_model", lambda: unloaded.append(True) or True)
+    stop = runner.StopEvent()
+
+    def stop_on_first_wait(_seconds):
+        stop.request()
+
+    code, _, _ = _container(
+        {"CRON_SCHEDULE": "0 3 * * 0", "UNLOAD_MODELS_AFTER_RUN": "false"},
+        lambda _stop: _ok(),
+        wait=stop_on_first_wait,
+        stop=stop,
+    )
+    assert code == 143
+    assert unloaded == []
+
+
+def test_main_rejects_invalid_embedding_backend(runner_main, monkeypatch, capsys):
+    from winnow import cli, runner
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "invalid-backend")
+    monkeypatch.setattr(cli, "run_once", lambda **k: pytest.fail("ran with invalid EMBEDDING_BACKEND"))
+    monkeypatch.setattr(runner, "run_container", lambda **k: pytest.fail("scheduled with invalid EMBEDDING_BACKEND"))
+    assert runner.main() == 1
+    assert "EMBEDDING_BACKEND" in capsys.readouterr().out
