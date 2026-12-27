@@ -571,12 +571,20 @@ def _tag_images(tmp_path, tag, inspect='echo "sha256:same"', **digests):
 @pytest.mark.parametrize(
     ("tag", "want"),
     [
-        ("", [["dev"], ["dev-cpu"], ["dev-rocm"], ["dev-intel"]]),
-        ("v1.2.3", [["latest", "v1.2.3"], ["cpu", "v1.2.3-cpu"], ["rocm", "v1.2.3-rocm"], ["intel", "v1.2.3-intel"]]),
+        ("", [["dev", "dev-cpu"], ["dev-gpu"], ["dev-rocm"], ["dev-intel"]]),
+        (
+            "v1.2.3",
+            [
+                ["latest", "v1.2.3", "cpu", "v1.2.3-cpu"],
+                ["gpu", "v1.2.3-gpu"],
+                ["rocm", "v1.2.3-rocm"],
+                ["intel", "v1.2.3-intel"],
+            ],
+        ),
     ],
 )
 def test_both_registries_get_the_same_tags_and_digests(tag, want, tmp_path):
-    sources = [["GPU"], ["CPU_AMD64", "CPU_ARM64"], ["ROCM"], ["INTEL"]]
+    sources = [["CPU_AMD64", "CPU_ARM64"], ["GPU"], ["ROCM"], ["INTEL"]]
     expected = [
         " ".join(["buildx imagetools create", *(f"-t {image}:{t}" for t in tags),
                   *(f"{image}@{DIGESTS[name]}" for name in names)])

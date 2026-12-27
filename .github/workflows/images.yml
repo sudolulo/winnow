@@ -206,13 +206,13 @@ jobs:
             done
           }
           if [ -n "$TAG" ]; then
-            tag_image "latest $TAG" "$GPU"
-            tag_image "cpu $TAG-cpu" "$CPU_AMD64" "$CPU_ARM64"
+            tag_image "latest $TAG cpu $TAG-cpu" "$CPU_AMD64" "$CPU_ARM64"
+            tag_image "gpu $TAG-gpu" "$GPU"
             tag_image "rocm $TAG-rocm" "$ROCM"
             tag_image "intel $TAG-intel" "$INTEL"
           else
-            tag_image "dev" "$GPU"
-            tag_image "dev-cpu" "$CPU_AMD64" "$CPU_ARM64"
+            tag_image "dev dev-cpu" "$CPU_AMD64" "$CPU_ARM64"
+            tag_image "dev-gpu" "$GPU"
             tag_image "dev-rocm" "$ROCM"
             tag_image "dev-intel" "$INTEL"
           fi

@@ -95,16 +95,16 @@ Use one `DATA_DIR` per service pair; reuse across pairs or mixed old/new writers
 
 | Tag | Arch | Acceleration |
 | :-- | :-- | :-- |
-| `:latest` | amd64 | NVIDIA CUDA 12.9.2 · requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) |
+| `:latest`, `:cpu` | amd64 + arm64 | **Default** · CPU only · ~2 GB smaller · no GPU required (pairs well with `IMMICH_ML_URL`) |
+| `:gpu` | amd64 | NVIDIA CUDA 12.9.2 · requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) |
 | `:rocm` | amd64 | AMD ROCm 6.4 · pass `/dev/kfd` + `/dev/dri` · not yet tested on a real GPU |
 | `:intel` | amd64 | Intel Arc / iGPU via OpenVINO · pass `/dev/dri`, set `OPENVINO_DEVICE=GPU` · not yet tested on a real GPU |
-| `:cpu` | amd64 + arm64 | CPU only · ~2 GB smaller · no GPU required |
 
 The same images, with the same tags, are published to `ghcr.io/sudolulo/winnow` and `git.arch.fyi/flan/winnow`. The examples use the first.
 
 ### Quick Start
 
-**NVIDIA:**
+**CPU (default — `:latest` / `:cpu`):**
 ```yaml
 services:
   winnow:
@@ -114,11 +114,18 @@ services:
       - API_KEY=your-immich-api-key
       - FRIGATE_URL=http://192.168.1.10:5000
       - CRON_SCHEDULE=0 3 * * 0
+      # Optional: reuse Immich ML for face embeddings (0 local model RAM/VRAM)
+      # - IMMICH_ML_URL=http://immich_machine_learning:3003
     volumes:
       - /path/to/models:/models    # INSIGHTFACE_HOME — persists Buffalo_L model (~300 MB)
       - /path/to/data:/app/data
       - /path/to/output:/app/frigate_train
+    mem_limit: 2g
     stop_grace_period: 60s         # let an in-flight upload finish on docker stop
+```
+
+**NVIDIA (`:gpu`):** use `image: ghcr.io/sudolulo/winnow:gpu` and add:
+```yaml
     deploy:
       resources:
         reservations:
@@ -128,7 +135,7 @@ services:
               capabilities: [gpu]
 ```
 
-**AMD (`:rocm`):** use `image: ghcr.io/sudolulo/winnow:rocm` and replace the `deploy:` block with:
+**AMD (`:rocm`):** use `image: ghcr.io/sudolulo/winnow:rocm` and add:
 ```yaml
     devices:
       - /dev/kfd
@@ -138,7 +145,7 @@ services:
       - "993"    # host GID of render: getent group render | cut -d: -f3
 ```
 
-**Intel (`:intel`):** use `image: ghcr.io/sudolulo/winnow:intel` and replace the `deploy:` block with:
+**Intel (`:intel`):** use `image: ghcr.io/sudolulo/winnow:intel` and add:
 ```yaml
     devices:
       - /dev/dri
@@ -148,8 +155,6 @@ services:
 Add `OPENVINO_DEVICE=GPU` to the `environment:` list; without it, inference runs on the CPU.
 
 `group_add` needs your host's numeric group IDs, because group names are looked up inside the image. Replace the example numbers with the output of the commands shown.
-
-**CPU (`:cpu`):** use `image: ghcr.io/sudolulo/winnow:cpu`, remove the `deploy:` block, and add `mem_limit: 2g` to prevent OOM on large libraries.
 
 See [compose.yml](compose.yml) for the full annotated example. Before the first start:
 
@@ -163,16 +168,16 @@ Supported architecture/backend combinations:
 
 | Architecture | `VARIANT` |
 | :-- | :-- |
-| amd64 | `gpu` (default, NVIDIA), `rocm`, `intel`, `cpu` |
-| arm64 | `cpu` only |
+| amd64 | `cpu` (default), `gpu` (NVIDIA), `rocm`, `intel` |
+| arm64 | `cpu` (default, only supported variant) |
 
-`VARIANT` still defaults to `gpu`, so plain `docker build .` on amd64 builds the NVIDIA image as before. **ARM64 builds must pass `--build-arg VARIANT=cpu`**:
+`VARIANT` defaults to `cpu`, so plain `docker build .` builds the CPU image on both `amd64` and `arm64`. To build an accelerated image on `amd64`, pass `--build-arg VARIANT=gpu` (or `rocm` / `intel`):
 
 ```sh
-docker buildx build --platform linux/arm64 --build-arg VARIANT=cpu -t winnow:cpu .
+docker build --build-arg VARIANT=gpu -t winnow:gpu .
 ```
 
-An ARM64 build with `VARIANT` omitted (`gpu`) or set to `rocm`/`intel` now stops at the first build step with that guidance instead of producing a CPU image under an accelerator name; there is no silent fallback. Unknown architectures or variants also fail the build.
+An ARM64 build with `VARIANT` explicitly set to `gpu`, `rocm`, or `intel` stops at the first build step with `--build-arg VARIANT=cpu` guidance instead of silently producing a CPU image under an accelerator name. Unknown architectures or variants also fail the build.
 
 The image installs winnow as a real wheel (built with the exact, hash-pinned build backend in `build-constraints.txt`) into the locked virtual environment, so the package is imported from `/app/.venv` site-packages; `PYTHONPATH=/app` is no longer set and the source tree is not copied into the image. `/app/scripts/smoke_artifact.py` checks the installed artifact offline (package origin and version, library imports, `--help` of all console scripts) without services, models or network:
 

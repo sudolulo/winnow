@@ -327,3 +327,11 @@ def test_rocm_fix_removes_the_cpu_module_and_clears_the_executable_stack(tmp_pat
     fixed = rocm.read_bytes()
     assert struct.unpack_from("<II", fixed, 64) == (1, 5)
     assert struct.unpack_from("<II", fixed, 120) == (0x6474E551, 6)
+
+
+def test_dockerfile_and_compose_default_to_cpu():
+    dockerfile = DOCKERFILE.read_text()
+    variants = re.findall(r"^ARG VARIANT=(\S+)$", dockerfile, re.M)
+    assert variants and all(v == "cpu" for v in variants), variants
+    compose = (ROOT / "compose.yml").read_text()
+    assert not re.search(r"^\s+driver:\s+nvidia\b", compose, re.M)

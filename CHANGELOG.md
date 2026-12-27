@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Idle model unloading (`UNLOAD_MODELS_AFTER_RUN`, default `true`)**: scheduled runs now release local InsightFace models and HTTP sessions before entering the idle wait between cron slots.
 
 ### Changed
+- **CPU by default for Docker images, `Dockerfile`, and `compose.yml`:** `:latest`, `:vX.Y.Z`, and `:dev` now point to the multi-arch (`amd64` + `arm64`) CPU image (keeping `:cpu` / `:dev-cpu` as aliases), `Dockerfile` defaults to `ARG VARIANT=cpu`, and `compose.yml` runs without GPU passthrough by default. NVIDIA CUDA builds are now published under explicit `:gpu`, `:vX.Y.Z-gpu`, and `:dev-gpu` tags (`--build-arg VARIANT=gpu`).
 
 - **Smaller local InsightFace footprint**: local `FaceAnalysis` loads only `allowed_modules=["detection", "recognition"]`, skipping unused `2d106det`, `1k3d68`, and `genderage` ONNX models (~40% less local RAM/VRAM).
 

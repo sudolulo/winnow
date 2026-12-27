@@ -7,10 +7,10 @@
 #   amd64 + cpu:   Ubuntu 26.04 (CPU-only, ~2 GB smaller image)
 #   arm64:         Ubuntu 24.04, VARIANT=cpu only (no CUDA/ROCm/OpenVINO wheels on ARM).
 #                  The arm64 gpu/rocm/intel aliases exist only so the platform guard
-#                  below can reject them with guidance. VARIANT defaults to gpu, so
-#                  ARM64 builds must pass --build-arg VARIANT=cpu.
+#                  below can reject them with guidance. VARIANT defaults to cpu, so
+#                  plain `docker build .` works on both amd64 and arm64.
 
-ARG VARIANT=gpu
+ARG VARIANT=cpu
 
 FROM --platform=$BUILDPLATFORM nvidia/cuda:12.9.2-cudnn-runtime-ubuntu24.04 AS base-amd64-gpu
 FROM ubuntu:24.04 AS base-amd64-rocm
@@ -30,7 +30,7 @@ FROM ubuntu:24.04 AS base-arm64-cpu
 FROM base-${TARGETARCH}-${VARIANT} AS platform
 
 ARG TARGETARCH
-ARG VARIANT=gpu
+ARG VARIANT=cpu
 COPY scripts/docker/check-platform.sh /usr/local/lib/winnow/check-platform.sh
 RUN sh /usr/local/lib/winnow/check-platform.sh "$TARGETARCH" "$VARIANT"
 
@@ -38,7 +38,7 @@ RUN sh /usr/local/lib/winnow/check-platform.sh "$TARGETARCH" "$VARIANT"
 
 FROM platform AS build
 
-ARG VARIANT=gpu
+ARG VARIANT=cpu
 ENV DEBIAN_FRONTEND=noninteractive
 # Compile bytecode at install time (uv sync and the wheel install below): the
 # runtime venv is root-owned and read-only to the app user, so Python could
@@ -117,7 +117,7 @@ RUN chmod +x /app/entrypoint.sh
 
 FROM platform AS runtime
 
-ARG VARIANT=gpu
+ARG VARIANT=cpu
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="winnow" \
       org.opencontainers.image.description="Selects diverse, high-quality photos from Immich as training data for Frigate face recognition." \
