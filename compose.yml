@@ -83,17 +83,21 @@ services:
     # Let an in-flight Immich/Frigate request (upload timeout 30 s) finish on docker stop.
     stop_grace_period: 60s
 
-    # ── GPU device passthrough ─────────────────────────────────────────────────
-    # NVIDIA (default — requires nvidia-container-toolkit):
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
+    # ── Optional GPU device passthrough ───────────────────────────────────────
+    # The default :latest image is CPU-only (amd64 + arm64) and needs no GPU.
+    # For zero local model overhead, set IMMICH_ML_URL above to reuse Immich ML.
     #
-    # AMD ROCm — replace the deploy block above with:
+    # NVIDIA CUDA — switch image to ghcr.io/sudolulo/winnow:gpu (requires
+    # nvidia-container-toolkit) and uncomment:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    #
+    # AMD ROCm — switch image to ghcr.io/sudolulo/winnow:rocm and uncomment:
     #   devices:
     #     - /dev/kfd
     #     - /dev/dri
@@ -101,7 +105,7 @@ services:
     #     - "44"     # host GID of video:  getent group video | cut -d: -f3
     #     - "993"    # host GID of render: getent group render | cut -d: -f3
     #
-    # Intel Arc / iGPU — replace the deploy block above with:
+    # Intel Arc / iGPU — switch image to ghcr.io/sudolulo/winnow:intel and uncomment:
     #   devices:
     #     - /dev/dri
     #   group_add:
