@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Tests now cover which photos are replaced or skipped, that resets delete only files winnow uploaded, and how failed Frigate listings and deletes are handled.
+
 ## [0.7.0] - 2026-12-25
 
 ### Changed (upgrade notes)

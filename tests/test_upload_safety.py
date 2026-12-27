@@ -395,3 +395,93 @@ def test_photo_without_a_face_is_still_rejected_rather_than_retried_forever(worl
     assert world.run(world.job("a")) == [("a", "permanent_rejection", "frigate_rejected")]
     assert ut.load_rejected_ids() == {"a"}
     assert world.frigate.registered() == []
+
+
+# --- 6. Which photos are worth uploading ------------------------------------------
+
+
+@pytest.mark.parametrize("match, blur, stored, reason", [
+    (("Alice", 0.6), 100.0, 0.5, "not_better_than_replaced"),
+    (("Alice", 0.5), 100.0, 0.5, "not_better_than_replaced"),  # a tie is not an improvement
+    (("unknown", 0.3), 100.0, 0.5, "no_replacement_score"),
+    (("Alice", 0.4), 0.5, None, "not_better_than_replaced"),  # blur decides without stored scores
+    (("Alice", 0.4), None, None, "no_replacement_score"),
+])
+def test_photo_not_shown_to_be_better_never_replaces_one_at_the_cap(world, match, blur, stored, reason):
+    world.seed("old", "older", frigate_score=stored)
+    world.frigate.match = match
+    job = world.job("a")
+    job["score_map"] = {"0.jpg": blur}
+    assert world.run(job) == [("a", "skipped", reason)]
+    assert world.frigate.log == ["recognize"]
+    assert sorted(world.saved().values()) == ["old", "older"]
+
+
+def test_replacement_by_novelty_removes_the_most_redundant_photo(world):
+    world.seed("novel", frigate_score=0.3)
+    world.seed("redundant", frigate_score=0.7)
+    world.frigate.match = ("Alice", 0.5)
+    assert world.run(world.job("a")) == [("a", "uploaded", "http_accepted")]
+    assert sorted(world.saved().values()) == ["a", "novel"]
+    assert "redundant.webp" not in world.frigate.faces["Alice"]
+
+
+@pytest.mark.parametrize("ceiling, score, uploaded", [
+    (None, 0.61, False), (None, 0.6, True),  # unset: the most redundant tracked photo is the bar
+    (0.8, 0.81, False), (0.8, 0.8, True),
+    (0.0, 0.99, True),  # 0 turns the gate off
+])
+def test_covered_photo_is_skipped_below_the_cap(world, ceiling, score, uploaded):
+    world.set(executor.Config, "FRIGATE_SCORE_CEILING", ceiling)
+    world.seed("old", frigate_score=0.6)
+    world.frigate.match = ("Alice", score)
+    expected = ("a", "uploaded", "http_accepted") if uploaded else ("a", "skipped", "already_covered")
+    assert world.run(world.job("a")) == [expected]
+    assert len(world.frigate.registered()) == uploaded
+    assert ut.load_rejected_ids() == set()
+
+
+def test_nothing_is_sent_when_the_faces_cannot_be_listed_right_before_uploading(world):
+    world.seed("old")
+    post = requests.post
+
+    def recognize(url, **kwargs):
+        world.frigate.listing_down = True
+        return post(url, **kwargs)
+
+    world.set(requests, "post", recognize)
+    assert world.run(world.job("a")) == [("a", "retryable_failure", "frigate_unavailable")]
+    assert world.frigate.registered() == []
+    assert ut.load_uploaded_ids() == {"old"}
+    assert ut.load_rejected_ids() == set()
+
+
+# --- 7. Resets --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("everyone", [False, True])
+def test_reset_deletes_only_files_winnow_uploaded(world, everyone):
+    world.frigate.faces = {"Alice": ["manual.webp"], "Bob": ["manual.webp"], "Carol": ["manual.webp"]}
+    world.seed("a")
+    world.seed("b", name="Bob")
+    ut.mark_rejected("bad", "Alice")
+    if everyone:
+        ut.reset_all_people()
+    else:
+        ut.reset_person("Alice")
+    bob = ["manual.webp"] if everyone else ["manual.webp", "b.webp"]
+    assert world.frigate.faces == {"Alice": ["manual.webp"], "Bob": bob, "Carol": ["manual.webp"]}
+    ut._cache.clear()
+    assert ut.load_uploaded_ids() == (set() if everyone else {"b"})
+    assert ut.load_rejected_ids() == set()
+
+
+@pytest.mark.parametrize("reset", [ut.reset_all_people, lambda: ut.reset_person("Alice")])
+def test_reset_goes_ahead_when_frigate_refuses_the_delete(world, caplog, reset):
+    world.seed("a")
+    world.frigate.delete_works = False
+    reset()
+    assert "Could not delete Frigate files for Alice" in caplog.text
+    ut._cache.clear()
+    assert ut.load_uploaded_ids() == set()
+    assert ut.get_tracked_frigate_filenames("Alice") == set()

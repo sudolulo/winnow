@@ -3,6 +3,7 @@
 import os
 
 import pytest
+import requests
 
 
 class _FakeResponse:
@@ -77,3 +78,21 @@ def test_get_all_frigate_person_files_rejects_scalar_body(monkeypatch):
     from winnow import frigate_api
     monkeypatch.setattr(frigate_api.requests, "get", lambda *a, **k: _FakeResponse(42))
     assert frigate_api.get_all_frigate_person_files() is None
+
+
+@pytest.mark.parametrize("answer, deleted", [
+    (200, True),
+    (404, True),  # already gone: the caller must drop its mapping and free the slot
+    (500, False),
+    (requests.ConnectionError(), False),
+])
+def test_delete_reports_whether_the_files_are_gone(monkeypatch, answer, deleted):
+    from winnow import frigate_api
+
+    def post(url, **kwargs):
+        if isinstance(answer, Exception):
+            raise answer
+        return _FakeResponse({}, answer)
+
+    monkeypatch.setattr(frigate_api.requests, "post", post)
+    assert frigate_api.delete_frigate_person_files("Alice", ["a.webp"]) is deleted
