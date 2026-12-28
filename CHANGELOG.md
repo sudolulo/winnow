@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Smaller local InsightFace footprint**: local `FaceAnalysis` loads only `allowed_modules=["detection", "recognition"]`, skipping unused `2d106det`, `1k3d68`, and `genderage` ONNX models (~40% less local RAM/VRAM).
 
+### Fixed
+
+- **Immich ML**: a face with an out-of-range number in the server's answer is skipped instead of aborting the selection, and a user name or password in `IMMICH_ML_URL` is no longer written to the log.
+- **`UNLOAD_MODELS_AFTER_RUN` set in a `.env` file** is no longer ignored by the scheduled runner.
+- The bundled `compose.yml` no longer describes `:latest` as the NVIDIA image.
+
 ## [0.7.0] - 2026-12-25
 
 ### Changed (upgrade notes)

@@ -163,3 +163,23 @@ def test_disabled_cache_ignores_safe_identity(cache_env, monkeypatch):
 
     assert len(calls) == 2
     assert sorted(path.name for path in cache_dir.iterdir()) == sorted(snapshot)
+
+
+def test_damaged_entry_is_recomputed_and_repaired_but_a_failure_is_never_cached(cache_env, monkeypatch):
+    cache_dir, _, calls = cache_env
+    image = Image.new("RGB", (8, 8))
+    identity = embedding_identity(**BASE)
+    compute = embeddings.get_face_embedding
+
+    monkeypatch.setattr(embeddings, "get_face_embedding", lambda *args: None)  # e.g. Immich ML timed out
+    assert embeddings.get_embedding(image, "photo", cache_identity=identity) is None
+    monkeypatch.setattr(embeddings, "get_face_embedding", compute)
+    embeddings.get_embedding(image, "photo", cache_identity=identity)
+    assert len(calls) == 1
+
+    (entry,) = cache_dir.glob("e1-*.npy")
+    entry.write_bytes(entry.read_bytes()[:-8])  # another process was killed while writing
+    repaired = embeddings.get_embedding(image, "photo", cache_identity=identity)
+    assert len(calls) == 2
+    np.testing.assert_array_equal(embeddings.get_embedding(image, "photo", cache_identity=identity), repaired)
+    assert len(calls) == 2

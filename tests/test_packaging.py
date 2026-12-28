@@ -335,3 +335,17 @@ def test_dockerfile_and_compose_default_to_cpu():
     assert variants and all(v == "cpu" for v in variants), variants
     compose = (ROOT / "compose.yml").read_text()
     assert not re.search(r"^\s+driver:\s+nvidia\b", compose, re.M)
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+def test_default_variant_builds_on_every_architecture(arch):
+    dockerfile = DOCKERFILE.read_text()
+    variant = re.search(r"^ARG VARIANT=(\S+)$", dockerfile, re.M).group(1)
+    assert re.search(rf"^FROM \S+ AS base-{arch}-{variant}$", dockerfile, re.M)
+    assert _check_platform(arch, variant).returncode == 0
+
+
+def test_default_compose_requests_no_accelerator():
+    compose = (ROOT / "compose.yml").read_text()
+    assert re.findall(r"^    image: (\S+)$", compose, re.M) == ["ghcr.io/sudolulo/winnow:latest"]
+    assert not re.search(r"^\s+(deploy|devices|group_add|runtime|gpus):", compose, re.M)

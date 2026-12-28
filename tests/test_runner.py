@@ -894,3 +894,41 @@ def test_main_rejects_invalid_embedding_backend(runner_main, monkeypatch, capsys
     monkeypatch.setattr(runner, "run_container", lambda **k: pytest.fail("scheduled with invalid EMBEDDING_BACKEND"))
     assert runner.main() == 1
     assert "EMBEDDING_BACKEND" in capsys.readouterr().out
+
+
+def test_models_are_unloaded_after_a_crashed_run_and_before_reporting_idle(monkeypatch):
+    from winnow import embeddings, runner
+
+    status, stop, seen = FakeStatus(), runner.StopEvent(), []
+    monkeypatch.setattr(embeddings, "unload_embedding_model", lambda: seen.append(status.phases()[-1]))
+
+    def crash(_stop):
+        raise RuntimeError("boom")
+
+    _container({"CRON_SCHEDULE": "0 3 * * 0"}, crash, wait=lambda _s: stop.request(), stop=stop, status=status)
+    assert seen == ["running"]
+    assert status.phases()[-2:] == ["idle", "stopping"]
+
+
+@pytest.mark.parametrize("exported, dotenv, unloads", [
+    (None, "false", 0),
+    ("true", "false", 1),  # an exported value wins over .env
+])
+def test_main_honours_unload_setting_from_dotenv(runner_main, monkeypatch, exported, dotenv, unloads):
+    from winnow import cli, embeddings, runner
+
+    unloaded = []
+    monkeypatch.setenv("CRON_SCHEDULE", "0 3 * * 0")
+    if exported is not None:
+        monkeypatch.setenv("UNLOAD_MODELS_AFTER_RUN", exported)
+
+    def load_environment():
+        if "UNLOAD_MODELS_AFTER_RUN" not in os.environ:
+            monkeypatch.setenv("UNLOAD_MODELS_AFTER_RUN", dotenv)
+
+    monkeypatch.setattr(cli, "load_environment", load_environment)
+    monkeypatch.setattr(cli, "run_once", lambda **k: _ok())
+    monkeypatch.setattr(embeddings, "unload_embedding_model", lambda: unloaded.append(True))
+    monkeypatch.setattr(runner.StopEvent, "wait", lambda self, _seconds=None: self.request())
+    assert runner.main() == 143
+    assert len(unloaded) == unloads

@@ -1,13 +1,19 @@
 """Embedding boundary and model loading, without real models."""
 
+import io
+import json
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+import requests
 from PIL import Image
 
 from winnow import embeddings
+from winnow.http import RunCancelled, stop_scope
 
 
 def test_embedding_detector_receives_bgr(monkeypatch):
@@ -198,8 +204,6 @@ def test_embedding_backend_resolution(monkeypatch):
 
 @pytest.mark.parametrize("as_json_string", [False, True])
 def test_immich_ml_predict_parses_embeddings_and_matches_target_box(monkeypatch, as_json_string):
-    import json
-
     monkeypatch.setenv("EMBEDDING_BACKEND", "immich-ml")
     monkeypatch.setenv("IMMICH_ML_URL", "http://immich-ml.test:3003")
     monkeypatch.setenv("IMMICH_ML_MODEL", "buffalo_l")
@@ -280,3 +284,169 @@ def test_immich_ml_missing_url_fails_closed_without_local_load(monkeypatch):
     assert embeddings.is_embedding_available() is False
     assert embeddings.load_embedding_model() is False
     assert embeddings.get_face_embedding(Image.new("RGB", (32, 32))) is None
+
+
+# ---- Immich ML failure handling, through the real HTTP policy layer -------------
+
+ML_URL = "http://immich-ml.test:3003"
+BOX = {"x1": 0, "y1": 0, "x2": 32, "y2": 32}
+
+
+def _reply(body=b"", status=200):
+    response = requests.Response()
+    response.status_code = status
+    response.raw = io.BytesIO()
+    response._content = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return response
+
+
+def _faces(*faces):
+    return _reply({"facial-recognition": [{"boundingBox": box, "embedding": emb} for box, emb in faces]})
+
+
+@pytest.fixture
+def ml(monkeypatch):
+    """Immich ML answering from ``ping``/``predict``; an exception there is raised by the session."""
+    state = types.SimpleNamespace(ping=_reply(b"pong"), predict=_faces((BOX, [1.0, 0.0])), calls=[], closed=0, now=0.0)
+
+    class Session:
+        def _answer(self, url, timeout):
+            name = url.rsplit("/", 1)[1]
+            state.calls.append((name, timeout))
+            answer = getattr(state, name)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        def get(self, url, *, timeout, **_kwargs):
+            return self._answer(url, timeout)
+
+        def post(self, url, *, timeout, **_kwargs):
+            return self._answer(url, timeout)
+
+        def close(self):
+            state.closed += 1
+
+    monkeypatch.setenv("IMMICH_ML_URL", ML_URL)
+    monkeypatch.setattr(embeddings.requests, "Session", Session)
+    monkeypatch.setattr(embeddings, "_immich_ml_session", None)
+    monkeypatch.setattr(embeddings, "_immich_ml_ready", False)
+    monkeypatch.setattr(embeddings, "_load_failed_at", None)
+    monkeypatch.setattr(embeddings.time, "monotonic", lambda: state.now)
+    monkeypatch.setattr(embeddings, "get_insightface_app", lambda: pytest.fail("must not load local InsightFace"))
+    return state
+
+
+def _embed():
+    return embeddings.get_face_embedding(Image.new("RGB", (32, 32)))
+
+
+@pytest.mark.parametrize("failure", [
+    requests.ReadTimeout("slow"),
+    requests.ConnectionError("down"),
+    _reply(b"overloaded", 503),
+    _reply(b"<html>not json</html>"),
+    _reply(["unexpected"]),
+    _reply({"facial-recognition": None}),
+    _faces(),
+], ids=["timeout", "connection", "http-503", "not-json", "wrong-root", "null-faces", "no-faces"])
+def test_immich_ml_bad_answer_loses_one_photo_not_the_backend(ml, failure):
+    assert embeddings.load_embedding_model()
+    good, ml.predict = ml.predict, failure
+    assert _embed() is None
+    ml.predict = good
+    np.testing.assert_array_equal(_embed(), [1.0, 0.0])
+    assert [name for name, _ in ml.calls] == ["ping", "predict", "predict"]
+
+
+@pytest.mark.parametrize("box, embedding", [
+    (BOX, [10**400]),  # json accepts integers too large for a float
+    (BOX, "[1.0"),
+    (BOX, [[1.0, 0.0]]),
+    (BOX, []),
+    (BOX, [float("nan"), 1.0]),
+    ({**BOX, "x2": 10**400}, [0.0, 1.0]),
+    ({**BOX, "x2": float("nan")}, [0.0, 1.0]),
+    ({"x1": 0}, [0.0, 1.0]),
+    (None, [0.0, 1.0]),
+])
+def test_immich_ml_malformed_face_does_not_hide_a_valid_one(ml, box, embedding):
+    ml.predict = _faces((box, embedding), (BOX, [1.0, 0.0]))
+    np.testing.assert_array_equal(_embed(), [1.0, 0.0])
+
+
+def test_immich_ml_timeout_setting_applies_to_photos_but_is_capped_for_the_probe(ml, monkeypatch):
+    monkeypatch.setenv("IMMICH_ML_TIMEOUT", "45")
+    assert embeddings.load_embedding_model()
+    _embed()
+    assert ml.calls == [("ping", 10), ("predict", 45)]
+
+
+def test_unreachable_immich_ml_is_probed_again_only_after_the_wait(ml):
+    good, ml.ping = ml.ping, requests.ConnectTimeout("offline")
+    assert not embeddings.load_embedding_model()
+    ml.ping = good
+    ml.now = embeddings._LOAD_RETRY_SECONDS - 1
+    assert not embeddings.load_embedding_model()  # next person moments later
+    assert _embed() is None
+    assert len(ml.calls) == 1
+
+    ml.now += 1
+    assert embeddings.load_embedding_model()
+    assert _embed() is not None
+
+
+def test_unload_closes_the_immich_ml_session_and_lets_the_next_run_probe_at_once(ml):
+    good, ml.ping = ml.ping, requests.ConnectTimeout("offline")
+    assert not embeddings.load_embedding_model()
+    embeddings.unload_embedding_model()
+    embeddings.unload_embedding_model()
+    assert ml.closed == 1
+
+    ml.ping = good
+    assert embeddings.load_embedding_model()
+    assert _embed() is not None
+
+
+def test_immich_ml_stop_request_is_not_recorded_as_a_failure(ml):
+    stop = threading.Event()
+    stop.set()
+    with stop_scope(stop):
+        with pytest.raises(RunCancelled):
+            embeddings.load_embedding_model()
+        with pytest.raises(RunCancelled):
+            _embed()
+    assert ml.calls == []
+    assert embeddings.load_embedding_model()
+
+
+def test_immich_ml_url_credentials_are_never_logged(ml, monkeypatch, caplog, capsys):
+    from winnow import runner
+
+    monkeypatch.setenv("IMMICH_ML_URL", "http://bob:s3cret@immich-ml.test:3003")
+    with caplog.at_level("DEBUG"):
+        assert not embeddings.load_embedding_model()  # the HTTP policy refuses credentials in URLs
+    runner._check_models()
+    output = caplog.text + capsys.readouterr().out
+    assert output.count("immich-ml.test:3003") == 2
+    assert "s3cret" not in output
+
+
+def test_concurrent_callers_share_one_immich_ml_session(ml, monkeypatch):
+    both_constructing = threading.Barrier(2)
+    created = []
+
+    def construct():
+        created.append(object())
+        try:
+            both_constructing.wait(timeout=0.2)  # passes only if two constructors overlap
+        except threading.BrokenBarrierError:
+            pass
+        return created[-1]
+
+    monkeypatch.setattr(embeddings.requests, "Session", construct)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (f.result(timeout=30) for f in [pool.submit(embeddings._get_immich_ml_session)
+                                                       for _ in range(2)])
+    assert first is second
+    assert len(created) == 1

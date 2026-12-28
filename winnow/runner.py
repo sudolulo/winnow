@@ -589,12 +589,13 @@ def health_main() -> int:
 
 
 def _check_models() -> None:
+    from .config import redact_url
     from .embeddings import _get_immich_ml_model, _get_immich_ml_url, get_embedding_backend
 
     if get_embedding_backend() == "immich-ml":
         url = _get_immich_ml_url()
         model = _get_immich_ml_model()
-        print(f"  Using remote Immich ML embeddings ({url or 'unset'}, model={model})", flush=True)
+        print(f"  Using remote Immich ML embeddings ({redact_url(url) or 'unset'}, model={model})", flush=True)
         return
     insightface_home = os.environ.get("INSIGHTFACE_HOME", "/models/.insightface")
     if not os.path.exists(os.path.join(insightface_home, "models", "buffalo_l")):
@@ -657,11 +658,14 @@ def main() -> int:
     # Mode comes from the container environment, before any .env loading,
     # exactly as the legacy shell entrypoint decided it.
     environ = dict(os.environ)
-    # Imported once: models loaded by a run stay resident for later runs.
+    # Imported once: models kept loaded after a run are reused by later runs.
     from . import cli
     from .config import ConfigError, _getenv_bool, check_boolean_settings, parse_embedding_backend
 
     cli.load_environment()
+    # Unlike the mode, this setting may come from .env.
+    if "UNLOAD_MODELS_AFTER_RUN" in os.environ:
+        environ["UNLOAD_MODELS_AFTER_RUN"] = os.environ["UNLOAD_MODELS_AFTER_RUN"]
     if os.environ.get("TRACE_CROP_SIZE", "").strip() and resolve_mode(environ)[0] != "manual":
         # Read-only debug command: it never performed a run under the legacy
         # entrypoint either, so it stays a one-shot CLI invocation. Manual

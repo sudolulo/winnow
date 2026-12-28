@@ -26,7 +26,7 @@ import requests
 from PIL import Image
 
 from .cache import get_cache
-from .config import _getenv_bool, _getenv_positive_int, clean_url, parse_embedding_backend
+from .config import _getenv_bool, _getenv_positive_int, clean_url, parse_embedding_backend, redact_url
 from .http import request_same_origin
 
 logger = logging.getLogger(__name__)
@@ -352,11 +352,11 @@ def _ping_immich_ml() -> bool:
         finally:
             response.close()
     except Exception as e:
-        logger.error("Failed to connect to Immich ML at %s: %s", url, e)
+        logger.error("Failed to connect to Immich ML at %s: %s", redact_url(url), e)
         _load_failed_at = time.monotonic()
         return False
 
-    logger.info("Immich ML: connected at %s (model=%s)", url, model)
+    logger.info("Immich ML: connected at %s (model=%s)", redact_url(url), model)
     _immich_ml_ready = True
     _load_failed_at = None
     return True
@@ -382,7 +382,7 @@ def _parse_immich_ml_faces(payload: object) -> list[_RemoteFace]:
             if isinstance(raw_emb, str):
                 raw_emb = json.loads(raw_emb)
             vec = np.asarray(raw_emb, dtype=np.float32)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if vec.ndim != 1 or vec.size == 0 or not np.all(np.isfinite(vec)):
             continue

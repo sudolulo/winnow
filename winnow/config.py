@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import ClassVar
 
@@ -115,6 +116,11 @@ def parse_embedding_backend(raw: str | None) -> str:
 def clean_url(raw: str | None) -> str:
     """Return a base URL without surrounding whitespace or trailing slashes ('' if unset)."""
     return (raw or "").strip().rstrip("/")
+
+
+def redact_url(url: str) -> str:
+    """Return ``url`` for display, with any user name and password hidden."""
+    return re.sub(r"^(\w+://)?.*@", r"\1***@", url)
 
 
 class _Config:
