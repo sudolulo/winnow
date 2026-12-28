@@ -369,3 +369,40 @@ def test_selection_errors_copy_and_keep_bounded_message():
     agg = pickle.loads(pickle.dumps(SelectionReadError([err])))
     assert [d.reason for d in agg.diagnostics] == ["target_unavailable"]
     assert str(agg) == "No usable candidates after target enrichment failures"
+
+
+def test_unexpected_lookup_error_loses_one_photo_and_leaks_nothing(monkeypatch, caplog):
+    assets = make_assets(3)
+    ids = [a["id"] for a in assets]
+    harness = Harness()
+    install(monkeypatch, harness)
+    enrich = reconcile.enrich_asset_with_face_data
+
+    def flaky(asset, person):
+        if asset["id"] == ids[1]:
+            raise RuntimeError("http://user:hunter2@immich.test")
+        return enrich(asset, person)
+
+    monkeypatch.setattr(reconcile, "enrich_asset_with_face_data", flaky)
+    diagnostics = []
+    with caplog.at_level(logging.DEBUG):
+        result = select(assets, "time", 5, harness, diagnostics=diagnostics)
+    assert [a["id"] for a in result] == [ids[0], ids[2]]
+    assert [(d.asset_id, d.person_id, d.reason) for d in diagnostics] == [(ids[1], TARGET, "target_unavailable")]
+    assert "hunter2" not in caplog.text
+
+
+def test_crashing_quality_check_drops_only_that_photo(monkeypatch):
+    assets = make_assets(3)
+    harness = Harness()
+    install(monkeypatch, harness)
+    assess = diversity._assess_candidate
+
+    def flaky(img, asset, person_id):
+        if asset["id"] == assets[1]["id"]:
+            raise ValueError("bad pixels")
+        return assess(img, asset, person_id)
+
+    monkeypatch.setattr(diversity, "_assess_candidate", flaky)
+    result = select(assets, "time", 5, harness)
+    assert [a["id"] for a in result] == [assets[0]["id"], assets[2]["id"]]

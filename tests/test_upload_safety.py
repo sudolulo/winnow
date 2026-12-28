@@ -206,6 +206,41 @@ def test_unfinished_delete_is_dropped_when_the_person_is_no_longer_over_the_cap(
     assert ut.get_superseded_files("Alice") == []
 
 
+def test_deleted_file_that_cannot_be_unmapped_stops_replacing_and_heals_next_run(world):
+    world.seed("old", "older")
+    unmap = executor.remove_frigate_file
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    world.set(executor, "remove_frigate_file", fail)
+    assert world.run(world.job("a", "b")) == [
+        ("a", "uploaded", "http_accepted"), ("a", "failure", "bookkeeping_failed"),
+        ("b", "skipped", "replacement_paused"),
+    ]
+    assert len(world.frigate.faces["Alice"]) == 2
+    assert "old.webp" in world.saved()
+
+    world.set(executor, "remove_frigate_file", unmap)
+    world.run(world.job("c", replace=False))
+    assert set(world.saved()) == set(world.frigate.faces["Alice"])
+    assert ut.get_superseded_files("Alice") == []
+
+
+def test_unreadable_replacement_state_blocks_replacing_but_loses_nothing(world):
+    world.seed("old", "older")
+
+    def fail(name):
+        raise OSError("tracker")
+
+    world.set(executor, "get_superseded_files", fail)
+    outcome = executor.upload_to_frigate([world.job("a")])
+    assert [(o.asset_id, o.reason) for o in outcome.assets()] == [("a", "replacement_paused")]
+    assert outcome.people[0].errors == ["bookkeeping_failed"]
+    assert world.frigate.faces["Alice"] == ["old.webp", "older.webp"]
+    assert world.frigate.registered() == []
+
+
 # --- 2. Mapping -------------------------------------------------------------------
 
 

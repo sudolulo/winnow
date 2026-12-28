@@ -709,3 +709,45 @@ def test_merge_people_contract_and_per_person_results(monkeypatch, version, path
     assert immich_api.merge_people("keep", ["a", "b"]) is all_merged
     ((method, url, body),) = calls
     assert method == "POST" and url.endswith(path) and body == {"ids": ids}
+
+
+def _answer(monkeypatch, body=None, *, error=None):
+    from types import SimpleNamespace
+
+    from winnow import immich_api
+
+    def raise_for_status():
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(immich_api, "discover_immich_capabilities",
+                        lambda: immich_api.ImmichCapabilities((4, 0, 1), ordered_merge=True))
+    monkeypatch.setattr(immich_api, "request_same_origin", lambda *a, **k: SimpleNamespace(
+        raise_for_status=raise_for_status, json=lambda: body))
+    return immich_api
+
+
+@pytest.mark.parametrize("body", [
+    [], None, {"success": True}, [{"id": "a"}], [{"id": "a", "success": "true"}], [{"id": "other", "success": True}],
+])
+def test_merge_is_never_reported_done_on_an_unclear_answer(monkeypatch, body):
+    assert _answer(monkeypatch, body).merge_people("keep", ["a"]) is False
+
+
+def test_refused_merge_or_count_is_a_failure_not_an_exception(monkeypatch):
+    import requests
+
+    api = _answer(monkeypatch, [{"id": "a", "success": True}], error=requests.HTTPError("403"))
+    assert api.merge_people("keep", ["a"]) is False
+    api = _answer(monkeypatch, {"assets": 7}, error=requests.HTTPError("403"))
+    assert api.fetch_person_asset_count("p") is None
+
+
+@pytest.mark.parametrize("body, count", [
+    ({"assets": 7}, 7), ({"assets": 0}, 0),
+    ({"assets": -1}, None), ({"assets": True}, None), ({"assets": "7"}, None), ({}, None), (None, None),
+])
+def test_unreadable_asset_count_is_unknown_never_a_number(monkeypatch, body, count):
+    """The count decides which person survives a merge that cannot be undone."""
+    result = _answer(monkeypatch, body).fetch_person_asset_count("p")
+    assert result == count and type(result) is type(count)

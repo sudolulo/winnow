@@ -149,6 +149,23 @@ def test_gpu_failure_during_inference_switches_to_the_cpu(loader, monkeypatch):
     assert loader.loads == [0, -1]  # switched once, not per photo
 
 
+@pytest.mark.parametrize("cpu_works", [True, False])
+def test_gpu_failure_during_loading_tries_the_cpu_once(loader, monkeypatch, cpu_works):
+    loader.providers = ["CUDAExecutionProvider"]
+
+    def prepare(self, ctx_id, det_size):
+        loader.loads.append(ctx_id)
+        if ctx_id == 0 or not cpu_works:
+            raise RuntimeError("no memory")
+
+    monkeypatch.setattr(sys.modules["insightface.app"].FaceAnalysis, "prepare", prepare)
+    for _ in range(2):
+        assert embeddings.load_embedding_model() is cpu_works
+        assert embeddings.is_embedding_loaded() is cpu_works
+    assert loader.loads == [0, -1]
+    assert loader.requested == ["CPUExecutionProvider"]
+
+
 def test_silent_fallback_to_the_cpu_is_reported(loader, caplog):
     loader.providers = ["CUDAExecutionProvider"]
     loader.active = ["CPUExecutionProvider"]

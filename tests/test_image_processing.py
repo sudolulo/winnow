@@ -100,3 +100,63 @@ def test_alignment_never_uses_another_face(monkeypatch, tmp_path, boxes, expecte
     else:
         assert result == (112, 112)
         assert aligned == [expected]
+
+
+def _face_asset(box, meta=(100, 50)):
+    return {"id": "a", "people": [None, {"id": "other", "faces": [{}]}, {"id": "p", "faces": [{
+        "boundingBoxX1": box[0], "boundingBoxY1": box[1], "boundingBoxX2": box[2], "boundingBoxY2": box[3],
+        "imageWidth": meta[0], "imageHeight": meta[1],
+    }]}]}
+
+
+@pytest.mark.parametrize("detector", ["off", "crashes"])
+def test_crop_is_scaled_from_the_detection_image_to_the_photo(monkeypatch, tmp_path, detector):
+    """Immich's box is in its smaller detection image; unscaled, the crop shows something else."""
+    def crash(_image):
+        raise RuntimeError("detector")
+
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", detector == "crashes")
+    monkeypatch.setattr(processing.Config, "FACE_MARGIN", 0.0)
+    # The axes scale differently (4x and 6x), so mixing them up shows too.
+    photo = Image.new("RGB", (400, 300), (0, 0, 255))
+    photo.paste((255, 0, 0), (200, 120, 320, 240))
+    size = processing.process_face_mode(
+        photo, _face_asset((50, 20, 80, 40)), {"id": "p"}, str(tmp_path), 3, 90, types.SimpleNamespace(get=crash),
+    )
+    assert size == (120, 120)
+    assert [f.name for f in tmp_path.iterdir()] == ["3.jpg"]
+    with Image.open(tmp_path / "3.jpg") as crop:
+        assert crop.size == (120, 120)
+        for corner in ((2, 2), (117, 2), (2, 117), (117, 117)):
+            red, _, blue = crop.getpixel(corner)
+            assert red > 200 and blue < 60
+
+
+@pytest.mark.parametrize("photo_size, min_width, saved", [
+    ((400, 200), 90, True),  # 30px in the detection image, 120px in the photo
+    ((100, 50), 90, False),
+    ((400, 200), 121, False),
+])
+def test_minimum_face_width_is_judged_in_photo_pixels(monkeypatch, tmp_path, photo_size, min_width, saved):
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", False)
+    result = processing.process_face_mode(
+        Image.new("RGB", photo_size), _face_asset((50, 10, 80, 40)), {"id": "p"}, str(tmp_path), 0, min_width,
+    )
+    assert isinstance(result, tuple) is saved
+    assert saved or "face too small" in result
+    assert len(list(tmp_path.iterdir())) == saved
+
+
+def test_failed_save_leaves_no_partial_crop(monkeypatch, tmp_path):
+    def half_written(_self, path, **kwargs):
+        with open(path, "wb") as f:
+            f.write(b"half")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", False)
+    monkeypatch.setattr(Image.Image, "save", half_written)
+    with pytest.raises(OSError, match="disk full"):
+        processing.process_face_mode(
+            Image.new("RGB", (100, 50)), _face_asset((10, 10, 40, 40)), {"id": "p"}, str(tmp_path), 0, 1,
+        )
+    assert list(tmp_path.iterdir()) == []
