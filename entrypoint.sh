@@ -7,7 +7,6 @@ export PYTHONUNBUFFERED=1
 #   empty string   — stay alive, run nothing (use: docker exec -it winnow winnow)
 #   cron expression — run immediately, then on schedule from each completion
 #
-# One process owns startup, manual and scheduled lifetimes so models stay
-# resident, a failed scheduled run does not stop later slots, and SIGTERM /
-# SIGINT reach the runner directly (exit 143 / 130 after a cooperative stop).
+# One process owns startup, manual and scheduled lifetimes so a failed
+# scheduled run does not stop later slots, and SIGTERM / SIGINT reach the runner directly (exit 143 / 130 after a cooperative stop).
 exec /app/.venv/bin/winnow-runner

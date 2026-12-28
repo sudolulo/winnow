@@ -9,6 +9,8 @@
 
 **Docs:** [Setup](https://github.com/sudolulo/winnow/wiki/Setup) · [Troubleshooting](https://github.com/sudolulo/winnow/wiki/Troubleshooting) · [FAQ](https://github.com/sudolulo/winnow/wiki/FAQ)
 
+The wiki is partly out of date (for example, the `MAX_AUTO_IMAGES` default and the tracker format). Where it differs from this README, follow the README.
+
 `winnow` pulls photos from your [Immich](https://immich.app) library, selects the most diverse and highest-quality subset using AI embeddings, and delivers them as training data for [Frigate](https://frigate.video)'s face recognition.
 
 The best Frigate training data is images you curate manually — photos taken specifically for recognition, in controlled conditions, uploaded directly through Frigate's UI. Winnow is meant to supplement people in your library, not replace manual training. In some cases one has people they would like to recognize that do not occur in detections often enough to train a diverse dataset. This is meant to fill that gap.
@@ -39,7 +41,8 @@ Immich library
       │
       ▼
 4. Compute embeddings from the same preview thumbnails
-   • InsightFace (ArcFace / Buffalo_L) → 512-dim vector
+   • ArcFace / Buffalo_L → 512-dim vector, from local InsightFace or an
+     existing Immich ML server (EMBEDDING_BACKEND)
       │
       ▼
 5. Clean-up before selection
@@ -63,11 +66,12 @@ Immich library
    full-size rendition, then the preview)
       │
       ▼
-8. Crop and process — EXIF-corrected, landmark-aligned 112×112 crop (ArcFace format)
+8. Crop and process — EXIF-corrected, landmark-aligned 112×112 crop (ArcFace format);
+   with the Immich ML backend, an unaligned bounding-box crop with FACE_MARGIN
       │
       ▼
 9. Deliver — upload crops to Frigate's face registration API
-   ↳ if winnow already has images of this person in Frigate, every crop is
+   ↳ if Frigate already has any face enrolled, of anyone, every crop is
      scored by Frigate before the first upload; a crop Frigate confidently
      recognizes as someone else is skipped and reported
    ↳ below MAX_AUTO_IMAGES — upload, unless the novelty gate
@@ -199,11 +203,11 @@ The container runs as UID/GID `568`. Only `/app/data`, `/app/frigate_train`, `/a
 
 Schedules use the time zone in `TZ`, for example `TZ=America/New_York`, and follow its daylight saving changes. Without `TZ` the container uses UTC.
 
-In scheduled mode the process (and loaded models) stays resident between runs. The first run after a fresh install downloads InsightFace Buffalo_L (~300 MB); subsequent runs use the cached model from the mounted volume.
+In scheduled mode the process stays resident between runs, but local models are unloaded after each run to free RAM and VRAM; set `UNLOAD_MODELS_AFTER_RUN=false` to keep them loaded. With the local backend, the first run after a fresh install downloads InsightFace Buffalo_L (~300 MB); subsequent runs use the cached model from the mounted volume.
 
 #### Runner, health and shutdown
 
-The container entrypoint `exec`s one packaged process, `winnow-runner`, which owns all three lifetimes (`python scheduler.py` still works as a shim for it). The startup run, manual idling and scheduled runs share that process, so models stay loaded. In scheduled mode the next slot is computed from when the previous run *finished*; slots missed during a long run are skipped, not caught up. A failed run is logged with its exit status and later slots still run. An invalid cron expression or true/false setting exits `1` before the runner ever reports healthy. Manual mode no longer uses `sleep infinity`: the runner idles until it is stopped. `TRACE_CROP_SIZE` remains a one-shot debug command in run-once and scheduled modes; in manual mode it is ignored as before.
+The container entrypoint `exec`s one packaged process, `winnow-runner`, which owns all three lifetimes (`python scheduler.py` still works as a shim for it). The startup run, manual idling and scheduled runs share that process. In scheduled mode the next slot is computed from when the previous run *finished*; slots missed during a long run are skipped, not caught up. A failed run is logged with its exit status and later slots still run. An invalid cron expression or true/false setting exits `1` before the runner ever reports healthy. Manual mode no longer uses `sleep infinity`: the runner idles until it is stopped. `TRACE_CROP_SIZE` remains a one-shot debug command in run-once and scheduled modes; in manual mode it is ignored as before.
 
 The runner keeps a private status file in an app-owned `/tmp/winnow-*` directory (mode `0700`, file `0600`, written atomically) or in `WINNOW_STATUS_DIR` if you set one; that directory must already exist, be owned by the container user and not be group/world accessible or a symlink, otherwise the runner exits `1`. The Docker `HEALTHCHECK` runs `winnow-health`, which reads only that file: it never contacts Immich or Frigate and never loads a model. It reports healthy only when exactly one status file belongs to a live runner (PID plus process start time, so a reused PID does not count), the mode matches `CRON_SCHEDULE`, the phase is appropriate for that mode and the heartbeat (refreshed every 10 s, also during a run) is under 120 s old. Missing, stale, symlinked, wrongly owned or permissioned, malformed or ambiguous status is unhealthy. Health is liveness only: a failed last run stays healthy, and `winnow-health` prints that the last run failed. Use the logs and run exit statuses for run success.
 
@@ -257,15 +261,15 @@ Structured search is used on stable Immich v3.4.2 and later (checked against the
 
 #### Advanced Tuning *(calibrated — do not adjust)*
 
-These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on launch if any are set. Image quality issues caused by non-default values will not be investigated.
+These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on launch if any are set, except the three `MAX_*` limits and values that mean off (such as `false` or `0`). Image quality issues caused by non-default values will not be investigated.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `ENABLE_FRIGATE_SCORES` | `true` | Call Frigate's recognize endpoint pre-upload to store diversity scores used for quality replacement. Adds ~200 ms per upload. Disabling also disables the below-cap novelty gate |
+| `ENABLE_FRIGATE_SCORES` | `true` | Call Frigate's recognize endpoint pre-upload to store diversity scores used for quality replacement. Adds ~200 ms per upload. Disabling also disables the below-cap novelty gate and the wrong-person check |
 | `FRIGATE_SCORE_CEILING` | *(unset)* | Below-cap novelty gate. Unset: dynamic — skips candidates whose Frigate score exceeds the most-redundant tracked file's score, auto-calibrates each run. `0`: disable entirely. Positive value (e.g. `0.85`): fixed hard ceiling |
 | `MIN_FACE_WIDTH` | `90` | Minimum face crop width in pixels |
 | `FACE_MARGIN` | `0.15` | Padding around bounding box crop (fraction of face size) |
-| `ENABLE_FACE_ALIGNMENT` | `true` | Align to ArcFace 112×112 format using facial landmarks |
+| `ENABLE_FACE_ALIGNMENT` | `true` | Align to ArcFace 112×112 format using facial landmarks. Needs the local embedding backend; with `immich-ml`, crops are not aligned |
 | `USE_FULL_RESOLUTION` | `true` | Download full-resolution originals rather than previews. If an original cannot be used, winnow tries Immich's full-size rendition, then the preview |
 | `MAX_MEDIA_BYTES` | `67108864` | Positive per-response streamed byte limit (64 MiB); an oversized original falls back to Immich's smaller renditions |
 | `MAX_IMAGE_PIXELS` | `40000000` | Positive image pixel limit checked before pixel decoding |
@@ -278,7 +282,7 @@ These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `EMBEDDING_BACKEND` | `auto` | Face embedding backend: `auto` (uses `immich-ml` when `IMMICH_ML_URL` is set, otherwise `local`), `local`, or `immich-ml` |
-| `IMMICH_ML_URL` | *(unset)* | Base URL of an existing Immich Machine Learning container (e.g. `http://immich_machine_learning:3003`). Reuses Immich's `buffalo_l` model with zero local GPU VRAM or ONNX model RAM; use the `:cpu` image without GPU passthrough |
+| `IMMICH_ML_URL` | *(unset)* | Base URL of an existing Immich Machine Learning container (e.g. `http://immich_machine_learning:3003`). Reuses Immich's `buffalo_l` model with zero local GPU VRAM or ONNX model RAM; use the `:cpu` image without GPU passthrough. Crops are then not landmark-aligned (see `ENABLE_FACE_ALIGNMENT`). If the server cannot be reached, photos are picked spread over time instead |
 | `IMMICH_ML_MODEL` | `buffalo_l` | Facial-recognition model name sent to Immich ML `/predict` |
 | `IMMICH_ML_TIMEOUT` | `30` | Timeout in seconds for Immich ML `/predict` requests |
 | `UNLOAD_MODELS_AFTER_RUN` | `true` | Unload local InsightFace models after each scheduled run so idle containers release RAM and GPU VRAM |
@@ -349,7 +353,7 @@ People must be named in Immich. If Immich has no named people but winnow has han
 
 - Only the named person's own face box is used. If it is missing, the photo is reported as a failure and retried on the next run. If Immich assigns several faces in one photo to the same person, the photo is skipped (`target_ambiguous`) without failing the run; correct the faces in Immich to use it.
 - A crop that Frigate matches to a different person at or above its `unknown_score` is skipped (`matches_other_person`) and not rejected, so a later run can accept it. This needs `ENABLE_FRIGATE_SCORES` and at least one face, of anyone, already in Frigate. If Frigate gives no answer, the crop is not uploaded and is retried on the next run (`identity_unverified`).
-- If no detected face overlaps the named person's box, the photo is skipped (`no_usable_face`) instead of using a neighbour's face.
+- If no detected face overlaps the named person's box, the photo is skipped (`no_usable_face`) instead of using a neighbour's face. With the `immich-ml` backend this check runs only during selection, not again when cropping.
 - If face recognition is turned off in Frigate, the run fails before reading Immich (`frigate_face_recognition_off`).
 - Videos and multi-frame images are skipped.
 - If an original is too large or cannot be decoded, winnow uses the full-size rendition Immich generated, then the preview.

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CPU by default for Docker images, `Dockerfile`, and `compose.yml`:** `:latest`, `:vX.Y.Z`, and `:dev` now point to the multi-arch (`amd64` + `arm64`) CPU image (keeping `:cpu` / `:dev-cpu` as aliases), `Dockerfile` defaults to `ARG VARIANT=cpu`, and `compose.yml` runs without GPU passthrough by default. NVIDIA CUDA builds are now published under explicit `:gpu`, `:vX.Y.Z-gpu`, and `:dev-gpu` tags (`--build-arg VARIANT=gpu`).
 
 - **Smaller local InsightFace footprint**: local `FaceAnalysis` loads only `allowed_modules=["detection", "recognition"]`, skipping unused `2d106det`, `1k3d68`, and `genderage` ONNX models (~40% less local RAM/VRAM).
+- **Documentation matches current behaviour**: the README, `compose.yml` and `.env.example` now say that the Immich ML backend does not align crops, that local models are unloaded between scheduled runs, and that `RESET_PERSON` also deletes winnow's files in Frigate. The bundled `compose.yml` uses `STRATEGY=adaptive`, the current name for `auto`.
 
 ## [0.7.0] - 2026-12-25
 
