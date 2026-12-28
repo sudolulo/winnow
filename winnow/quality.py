@@ -16,7 +16,9 @@ logger = logging.getLogger(__name__)
 
 def _laplacian_var(img_np: np.ndarray) -> float:
     gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY) if img_np.ndim == 3 else img_np
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    # 16-bit holds every value exactly (at most 4 x 255) in a quarter of the memory of float64.
+    _, std = cv2.meanStdDev(cv2.Laplacian(gray, cv2.CV_16S))
+    return float(std[0, 0] ** 2)
 
 
 @dataclass
@@ -52,7 +54,7 @@ def check_grayscale(img_np: np.ndarray) -> tuple[bool, str]:
         return False, "Grayscale (single channel)"
 
     # Compare channel means — IR/grayscale has nearly identical R, G, B
-    means = img_np[:, :, :3].mean(axis=(0, 1))
+    means = cv2.mean(img_np)
     max_diff = max(abs(means[0] - means[1]), abs(means[1] - means[2]), abs(means[0] - means[2]))
 
     if max_diff < 5.0:
@@ -155,10 +157,11 @@ def blur_score_from_image(img: Image.Image, max_dim: int = 1440) -> float | None
     try:
         score_img = img.convert("RGB") if img.mode != "RGB" else img
         if score_img.width > max_dim or score_img.height > max_dim:
-            if score_img is img:
-                score_img = score_img.copy()
-            score_img.thumbnail((max_dim, max_dim), Image.LANCZOS)
-        return _laplacian_var(np.array(score_img))
+            scale = max_dim / max(score_img.size)
+            size = max(1, round(score_img.width * scale)), max(1, round(score_img.height * scale))
+            # Resizes straight from the source; thumbnail() would first need a full-size copy.
+            score_img = score_img.resize(size, Image.LANCZOS, reducing_gap=2.0)
+        return _laplacian_var(np.asarray(score_img))
     except Exception as exc:
         logger.debug("blur_score_from_image failed: %s", exc)
         return None

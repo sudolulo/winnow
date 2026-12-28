@@ -268,10 +268,9 @@ def get_insightface_app():
             logger.debug("OpenVINO EP: device_type=%s", openvino_device)
 
         if not has_gpu_provider and not _is_force_cpu():
-            logger.warning(
-                "No GPU execution provider found — running InsightFace on CPU. "
-                "Ensure the container has GPU access and the correct variant image is used "
-                "(gpu for NVIDIA, rocm for AMD, intel for Intel Arc/iGPU)."
+            logger.info(
+                "This build has no GPU support, so InsightFace runs on the CPU. "
+                "For a GPU, use the gpu (NVIDIA), rocm (AMD) or intel (Arc/iGPU) image."
             )
 
         if ctx_id < 0:

@@ -264,11 +264,13 @@ class _Config:
         if _data_cfg_exists or config_file.exists():
             try:
                 data = json.loads(config_file.read_text())
+                if not isinstance(data, dict):
+                    raise ValueError("not a JSON object")
                 if not self.IMMICH_URL:
                     self.IMMICH_URL = clean_url(data.get("IMMICH_URL"))
                 if not os.getenv("OUTPUT_DIR"):
                     self.OUTPUT_DIR = data.get("OUTPUT_DIR", self.OUTPUT_DIR)
-            except (json.JSONDecodeError, OSError) as e:
+            except (ValueError, OSError) as e:
                 logging.warning("Failed to load config file: %s", e)
 
     @classmethod

@@ -1,6 +1,7 @@
 """Bounded media regressions; all transport is fake and images are tiny."""
 
 import io
+import struct
 
 import pytest
 from PIL import Image
@@ -570,3 +571,27 @@ def test_unidentifiable_successful_content_has_distinct_reason(media):
         download(media, response)
     assert error.value.reason == "unidentifiable"
     assert response.closed
+
+
+@pytest.mark.parametrize("error", [TypeError("tag"), AttributeError("tag"), struct.error("tag")])
+def test_broken_metadata_is_a_decode_failure(media, monkeypatch, error):
+    """Pillow raises plain Python errors for some damaged EXIF tags."""
+    def broken(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(media.ImageOps, "exif_transpose", broken)
+    with pytest.raises(media.MediaError) as caught:
+        media._decode_image(io.BytesIO(png_bytes()))
+    assert caught.value.reason == "decode"
+
+
+def test_rotated_photo_is_returned_upright(media):
+    exif = Image.Exif()
+    exif[274] = 6  # shown after a clockwise quarter turn
+    with Image.new("RGB", (4, 3), "red") as image, io.BytesIO() as out:
+        image.putpixel((0, 0), (0, 0, 255))
+        image.save(out, format="PNG", exif=exif)
+        body = out.getvalue()
+    with media._decode_image(io.BytesIO(body)) as result:
+        assert result.size == (3, 4)
+        assert result.getpixel((2, 0)) == (0, 0, 255)

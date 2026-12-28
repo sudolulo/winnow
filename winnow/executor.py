@@ -14,6 +14,7 @@ from rich import print as rprint
 from rich.markup import escape
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 
+from . import metrics
 from .config import Config, get_headers
 from .frigate_api import (
     FrigateModelNotReady,
@@ -532,6 +533,7 @@ def upload_to_frigate(jobs: list[dict]) -> RunOutcome:
         return outcome
     try:
         _upload_to_frigate(jobs, outcome)
+        metrics.finish_queued_jobs()
     except RunCancelled as cancelled:
         cancelled.attach(outcome)
         raise
@@ -602,7 +604,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
         upload_task = progress.add_task("[green]Uploading to Frigate", total=total_files)
 
         previous_person_id = None
-        for job in jobs:
+        for job in metrics.track_jobs(jobs):
             check_stop()
             try:
                 staging.close()

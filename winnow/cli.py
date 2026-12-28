@@ -9,7 +9,7 @@ from rich import print as rprint
 from rich.markup import escape
 from rich.prompt import Confirm
 
-from . import __version__
+from . import __version__, metrics
 from .config import Config, ConfigError, _getenv_bool, check_boolean_settings, clean_url, load_environment
 from .executor import execute_jobs, upload_to_frigate
 from .frigate_api import _get_frigate_url, get_face_settings
@@ -303,6 +303,8 @@ def run_once(*, stop: threading.Event | None = None) -> RunOutcome:
         logger.debug("Run failure detail", exc_info=True)
         rprint("[bold red]Run failed before completion; see logs for the error type.[/bold red]")
         outcome.run_error("run_failed")
+    finally:
+        metrics.jobs_queued(0)  # a stopped or failed run leaves nothing queued
     _report_outcome(outcome)
     return outcome
 
@@ -467,6 +469,7 @@ def _run_validated(outcome: RunOutcome, *, auto_mode: bool, dry_run: bool) -> No
         return
     if auto_mode or Confirm.ask(f"Ready to process {sum(j['limit'] for j in jobs)} images?"):
         check_stop()
+        metrics.jobs_queued(len(jobs))
         outcome.merge(execute_jobs(jobs))
         check_stop()
         outcome.merge(upload_to_frigate(jobs))

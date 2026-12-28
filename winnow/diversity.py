@@ -94,7 +94,7 @@ def select_diverse_assets(
     assets = [asset for asset in assets if asset.get("type") != "VIDEO"]
 
     # Deterministic time-sorted pool, capped before any target fetch.
-    assets = sorted(assets, key=lambda x: x.get("fileCreatedAt", ""))
+    assets = sorted(assets, key=lambda x: x.get("fileCreatedAt") or "")
     pool = _candidate_pool(assets, limit)
 
     # Exact-target enrichment once per candidate, before any media fetch.

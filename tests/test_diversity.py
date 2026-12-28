@@ -429,3 +429,13 @@ def test_face_size_is_judged_in_the_original_image(monkeypatch, width, height):
 def test_face_size_falls_back_to_preview_without_asset_dimensions(monkeypatch, size):
     assert _passes_size_filter(monkeypatch, 100, **size)
     assert not _passes_size_filter(monkeypatch, 50, **size)
+
+
+def test_asset_without_a_date_does_not_abort_selection(monkeypatch):
+    """YEARS_FILTER=0 keeps undated assets, so selection has to sort them."""
+    from winnow import diversity
+
+    monkeypatch.setattr(diversity.reconcile, "enrich_asset_with_face_data", lambda asset, person: asset)
+    assets = [{"id": "dated", "fileCreatedAt": "2020-01-01T00:00:00Z"}, {"id": "undated", "fileCreatedAt": None}]
+    selected = diversity.select_diverse_assets(assets, 5, "A", person_id="p", fetch_fn=lambda asset_id: None)
+    assert [a["id"] for a in selected] == ["undated", "dated"]

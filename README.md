@@ -207,6 +207,21 @@ The container entrypoint `exec`s one packaged process, `winnow-runner`, which ow
 
 The runner keeps a private status file in an app-owned `/tmp/winnow-*` directory (mode `0700`, file `0600`, written atomically) or in `WINNOW_STATUS_DIR` if you set one; that directory must already exist, be owned by the container user and not be group/world accessible or a symlink, otherwise the runner exits `1`. The Docker `HEALTHCHECK` runs `winnow-health`, which reads only that file: it never contacts Immich or Frigate and never loads a model. It reports healthy only when exactly one status file belongs to a live runner (PID plus process start time, so a reused PID does not count), the mode matches `CRON_SCHEDULE`, the phase is appropriate for that mode and the heartbeat (refreshed every 10 s, also during a run) is under 120 s old. Missing, stale, symlinked, wrongly owned or permissioned, malformed or ambiguous status is unhealthy. Health is liveness only: a failed last run stays healthy, and `winnow-health` prints that the last run failed. Use the logs and run exit statuses for run success.
 
+Set `WINNOW_HTTP_PORT` (for example `9108`) to also serve two read-only pages from the runner. They are off by default, need no login and contain no names, IDs, URLs or settings; still, publish the port only on a trusted network.
+
+| Path | Response |
+| :--- | :--- |
+| `/health` | The `winnow-health` check as JSON: `200` when healthy, `503` when not |
+| `/metrics` | Prometheus text format, see below |
+
+| Metric | Type | Meaning |
+| :--- | :--- | :--- |
+| `winnow_jobs_processed_total` | counter | Person jobs (one person's selected photos in one run) carried through to the end, with or without failures. A job cut short by a stop or a crash is not counted |
+| `winnow_queue_depth` | gauge | Person jobs waiting or in progress. `0` while photos are still being selected and between runs |
+| `winnow_last_success_timestamp_seconds` | gauge | Unix time the last run with exit status `0` finished, including runs that found nothing new and dry runs; `0` if there was none since the runner started |
+
+Values start again at zero when the container restarts. Runs started with `docker exec ... winnow` are separate processes and are not counted. An invalid port, or one already in use, stops the runner with exit status `1`.
+
 SIGTERM (`docker stop`) and SIGINT request a cooperative stop. No new Immich or Frigate request starts afterwards: not a retry, a redirect, the next asset or person, a replacement delete, a reset delete or a queued thumbnail download. The one exception is a single listing of the person's Frigate folder, so that an upload already sent can be matched to its file. A request that is already in flight is **not** cancelled. Its response and that asset's local bookkeeping (tracker mark and batch flush) complete, then the runner exits `143` (SIGTERM) or `130` (SIGINT). The run's summary records `cancelled`. Docker's default stop timeout is 10 s while an upload may take up to 30 s, so the bundled `compose.yml` sets `stop_grace_period: 60s`; keep it longer than your slowest request if you run the image another way. If the stop arrives before a replaced image is deleted, the person stays one image over the cap and the next run finishes the delete. An interrupted `RESET_PERSON=*` keeps the tracker for people whose files were not yet deleted.
 
 Not provided: there is no run lease (a manual `docker exec ... winnow` can overlap a scheduled run), no journal and no crash recovery, and an in-flight remote write is not undone or confirmed. The status file is not proof of ownership of any remote file. A runner killed with SIGKILL or out of memory leaves its `/tmp/winnow-*` directory behind; health ignores it, and it disappears when the container is recreated.
@@ -310,6 +325,7 @@ These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on
 | `CRON_SCHEDULE` | *(unset)* | Unset = run once and exit; empty = stay alive; cron expression = scheduled |
 | `TZ` | *(UTC in the container)* | Time zone name for `CRON_SCHEDULE`, such as `Europe/London`. An unknown name logs a warning and uses UTC |
 | `WINNOW_STATUS_DIR` | *(unset)* | Optional existing private directory (owned by the container user, mode `0700`, not a symlink) for the runner status file; default is a fresh private `/tmp/winnow-*` directory |
+| `WINNOW_HTTP_PORT` | *(unset)* | Port for the runner's read-only `/health` and `/metrics` pages; unset or blank turns them off |
 
 ---
 

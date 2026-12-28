@@ -146,3 +146,14 @@ def test_immich_url_is_trimmed(monkeypatch, tmp_path, source):
         cfg.interactive_setup()
     assert cfg.IMMICH_URL == "http://test:2283"
     config._Config.reset()
+
+
+@pytest.mark.parametrize("content", [b"[]", b"\xff\xfe\x00"])
+def test_damaged_config_file_is_ignored(monkeypatch, tmp_path, content):
+    from winnow.config import _Config
+
+    (tmp_path / ".immich_config.json").write_bytes(content)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    _Config.reset()
+    assert _Config().OUTPUT_DIR == "./frigate_train"
+    _Config.reset()

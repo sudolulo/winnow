@@ -5,15 +5,22 @@ The supplied HTTP session remains owned by its caller.
 """
 
 import io
+import struct
 import tempfile
 import warnings
 from collections.abc import Mapping
 
 import requests
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps
 
 from winnow.config import Config
 from winnow.http import request_same_origin
+
+# What Pillow raises for damaged files. Broken EXIF or TIFF tags surface as plain
+# TypeError, AttributeError or struct.error rather than its own error types.
+_PARSE_ERRORS = (
+    OSError, SyntaxError, ValueError, TypeError, AttributeError, LookupError, ArithmeticError, struct.error,
+)
 
 
 class MediaError(Exception):
@@ -148,7 +155,7 @@ def _decode_image(spool) -> Image.Image:
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             try:
                 source = Image.open(reader)
-            except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+            except _PARSE_ERRORS:
                 raise MediaError("unidentifiable") from None
             with source:
                 reader.check()
@@ -164,17 +171,12 @@ def _decode_image(spool) -> Image.Image:
                         raise MediaError("multiframe")
                     source.load()
                     reader.check()
-                    transposed = ImageOps.exif_transpose(source)
-                    try:
-                        reader.check()
-                        result = transposed.convert("RGB")
-                        reader.check()
-                        result.load()
-                        reader.check()
-                    finally:
-                        if transposed is not source:
-                            transposed.close()
-                except (OSError, SyntaxError, ValueError):
+                    # In place: a separate copy would hold a third full-size bitmap.
+                    ImageOps.exif_transpose(source, in_place=True)
+                    reader.check()
+                    result = source.convert("RGB")
+                    reader.check()
+                except _PARSE_ERRORS:
                     raise MediaError("decode") from None
             reader.check()
             return result

@@ -35,6 +35,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, tzinfo
 from zoneinfo import ZoneInfo
 
+from . import metrics
 from .outcomes import STAGED, UPLOADED, RunOutcome
 
 logger = logging.getLogger(__name__)
@@ -221,6 +222,8 @@ def run_container(
         if stop.is_set():
             return stopped()
         code = exit_status(outcome)
+        if code == 0:
+            metrics.run_succeeded(last_at)
         if mode == "once":
             return code
         if code:
@@ -674,6 +677,7 @@ def main() -> int:
     try:
         check_boolean_settings()
         parse_embedding_backend(os.getenv("EMBEDDING_BACKEND"))
+        port = metrics.http_port()
     except ConfigError as exc:
         print(f"Configuration Error: {exc}", flush=True)
         return 1
@@ -687,7 +691,14 @@ def main() -> int:
         print(f"Error: {exc}", flush=True)
         return 1
     status.start_heartbeat(clock=time.time)
+    server = None
     try:
+        if port is not None:
+            try:
+                server = metrics.MetricsServer(port, lambda: read_health(environ=environ, now=time.time()))
+            except OSError as exc:
+                print(f"Error: cannot listen on {metrics.PORT_ENV}={port} ({type(exc).__name__}).", flush=True)
+                return 1
         from .log_config import setup_logging
 
         def run(token: threading.Event) -> RunOutcome:
@@ -700,6 +711,8 @@ def main() -> int:
             environ=environ, run=run, clock=time.time, wait=stop.wait, status=status, stop=stop,
         )
     finally:
+        if server is not None:
+            server.close()
         status.close()
 
 

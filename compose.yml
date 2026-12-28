@@ -71,6 +71,7 @@ services:
       # - CRON_SCHEDULE=0 3 1 * *      # First of every month
       # - CRON_SCHEDULE=                # Manual mode (keep alive, no auto-run)
       # - TZ=America/New_York           # Time zone for the schedule (default: UTC)
+      # - WINNOW_HTTP_PORT=9108         # Serve read-only /health and /metrics (default: off)
     volumes:
       # Replace with absolute paths on your host, e.g. /opt/winnow/models.
       # winnow runs as UID/GID 568: sudo chown -R 568:568 <each folder>

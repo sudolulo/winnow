@@ -1,6 +1,7 @@
 """Tests for image quality filtering functions."""
 
 import numpy as np
+import pytest
 from PIL import Image
 
 
@@ -159,3 +160,23 @@ def test_assess_quality_skips_face_size_without_bbox():
     img = _noisy_color_image()
     result = assess_quality(img, face_bbox=None, confidence=0.9)
     assert result.passed
+
+
+def test_blur_score_matches_the_float64_reference():
+    """BLUR_THRESHOLD and stored tracker scores depend on this exact scale."""
+    import cv2
+
+    from winnow.quality import assess_quality
+
+    pixels = np.random.default_rng(0).integers(0, 256, (90, 120, 3), dtype=np.uint8)
+    expected = cv2.Laplacian(cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var()
+    assert assess_quality(Image.fromarray(pixels)).blur_score == pytest.approx(expected)
+
+
+def test_large_photo_is_scored_at_preview_size_and_left_unchanged():
+    from winnow.quality import blur_score_from_image
+
+    photo = Image.effect_noise((300, 200), 60).convert("RGB")
+    preview = photo.resize((144, 96), Image.LANCZOS)
+    assert blur_score_from_image(photo, max_dim=144) == pytest.approx(blur_score_from_image(preview), rel=0.05)
+    assert photo.size == (300, 200)

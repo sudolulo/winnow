@@ -11,11 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Remote Immich ML embedding backend (`EMBEDDING_BACKEND`, `IMMICH_ML_URL`, `IMMICH_ML_MODEL`, `IMMICH_ML_TIMEOUT`)**: reuse an existing Immich Machine Learning container's `buffalo_l` model over `POST /predict` so winnow runs with zero local GPU VRAM and minimal RAM (no local InsightFace/ONNX weights loaded).
 - **Idle model unloading (`UNLOAD_MODELS_AFTER_RUN`, default `true`)**: scheduled runs now release local InsightFace models and HTTP sessions before entering the idle wait between cron slots.
+- **Optional `/health` and Prometheus `/metrics` pages (`WINNOW_HTTP_PORT`, off by default)**: served read-only by the container runner, with `winnow_jobs_processed_total`, `winnow_queue_depth` and `winnow_last_success_timestamp_seconds`. Prior art: `prometheus_client` was not added, because three values need only a few lines of text and no new dependency.
 
 ### Changed
 - **CPU by default for Docker images, `Dockerfile`, and `compose.yml`:** `:latest`, `:vX.Y.Z`, and `:dev` now point to the multi-arch (`amd64` + `arm64`) CPU image (keeping `:cpu` / `:dev-cpu` as aliases), `Dockerfile` defaults to `ARG VARIANT=cpu`, and `compose.yml` runs without GPU passthrough by default. NVIDIA CUDA builds are now published under explicit `:gpu`, `:vX.Y.Z-gpu`, and `:dev-gpu` tags (`--build-arg VARIANT=gpu`).
 
 - **Smaller local InsightFace footprint**: local `FaceAnalysis` loads only `allowed_modules=["detection", "recognition"]`, skipping unused `2d106det`, `1k3d68`, and `genderage` ONNX models (~40% less local RAM/VRAM).
+- **Less CPU time and memory per photo**: the quality check of a preview is many times faster with the same scores, and decoding a full-resolution photo holds one full-size copy fewer in memory (about 140 MB less at the peak for 40 megapixels).
+- Running the CPU image no longer logs a warning about a missing GPU; it is now an informational message.
+
+### Fixed
+
+- A photo with damaged EXIF or TIFF tags is handled as an unreadable image, so the next smaller rendition is tried instead of failing the photo.
+- An asset without a creation date no longer aborts selection when `YEARS_FILTER=0`.
+- A damaged `.immich_config.json` (not text, or not a JSON object) is ignored with a warning instead of stopping the run.
 
 ### Fixed
 
