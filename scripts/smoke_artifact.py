@@ -17,9 +17,10 @@ help     ``winnow``, ``winnow-runner`` and ``winnow-health`` ``--help`` all
          exit 0 in an empty sandbox without API key, services, network or
          model files. A missing console script is a failure, never a skip.
 
-Network access and FaceAnalysis construction are refused by in-process guards
-(also injected into each help command), so an accidental download or model
-load fails the smoke instead of happening.
+During the ``imports`` and ``help`` steps, network access and FaceAnalysis
+construction are refused by in-process guards (also injected into each help
+command), so an accidental download or model load fails the smoke instead of
+happening. (``origin`` runs first and only checks installed package metadata.)
 """
 
 from __future__ import annotations

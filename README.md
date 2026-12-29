@@ -183,10 +183,11 @@ An ARM64 build with `VARIANT` explicitly set to `gpu`, `rocm`, or `intel` stops 
 The image installs winnow as a real wheel (built with the exact, hash-pinned build backend in `build-constraints.txt`) into the locked virtual environment, so the package is imported from `/app/.venv` site-packages; `PYTHONPATH=/app` is no longer set and the source tree is not copied into the image. `/app/scripts/smoke_artifact.py` checks the installed artifact offline (package origin and version, library imports, `--help` of all console scripts) without services, models or network:
 
 ```sh
+docker build -t winnow:cpu .
 docker run --rm --network none --entrypoint /app/.venv/bin/python winnow:cpu /app/scripts/smoke_artifact.py
 ```
 
-The container runs as UID/GID `568`. Only `/app/data`, `/app/frigate_train`, `/app/.if_cache` (legacy `CACHE_DIR`) and `/models` are owned by that user; `/app` and the virtual environment are root-owned and read-only to it. Point `DATA_DIR`/`OUTPUT_DIR` at those paths or at mounted volumes writable by UID 568. Accelerator variants are built but not hardware-tested by this smoke.
+The container runs as UID/GID `568`. Its writable app paths (`/app/data`, `/app/frigate_train`, `/app/.if_cache` for legacy `CACHE_DIR`, `/models` and `/models/.insightface`) and home directory are owned by that user; `/app` and the virtual environment are root-owned and read-only to it. Point `DATA_DIR`/`OUTPUT_DIR` at those paths or at mounted volumes writable by UID 568. Accelerator variants are built but not hardware-tested by this smoke.
 
 ### Scheduling
 
@@ -200,13 +201,13 @@ The container runs as UID/GID `568`. Only `/app/data`, `/app/frigate_train`, `/a
 
 Schedules use the time zone in `TZ`, for example `TZ=America/New_York`, and follow its daylight saving changes. Without `TZ` the container uses UTC.
 
-In scheduled mode the process stays resident between runs; local embedding models are unloaded after each run by default (`UNLOAD_MODELS_AFTER_RUN=true`) to release RAM/VRAM while idle. The first run after a fresh install downloads InsightFace Buffalo_L (~300 MB) unless using `IMMICH_ML_URL`; subsequent runs use the cached model from the mounted volume.
+In scheduled mode the process stays resident between runs; local embedding models are unloaded after each run by default (`UNLOAD_MODELS_AFTER_RUN=true`) to release RAM/VRAM while idle. The first non-dry run that needs local embeddings after a fresh install downloads InsightFace Buffalo_L (~300 MB) unless using `IMMICH_ML_URL`; subsequent runs use the cached model from the mounted volume.
 
 #### Runner, health and shutdown
 
 The container entrypoint `exec`s one packaged process, `winnow-runner`, which owns all three lifetimes (`python scheduler.py` still works as a shim for it). The startup run, manual idling and scheduled runs share that process; set `UNLOAD_MODELS_AFTER_RUN=false` to keep local models loaded between scheduled runs. In scheduled mode the next slot is computed from when the previous run *finished*; slots missed during a long run are skipped, not caught up. A failed run is logged with its exit status and later slots still run. An invalid cron expression or true/false setting exits `1` before the runner ever reports healthy. Manual mode no longer uses `sleep infinity`: the runner idles until it is stopped. `TRACE_CROP_SIZE` remains a one-shot debug command in run-once and scheduled modes; in manual mode it is ignored as before.
 
-The runner keeps a private status file in an app-owned `/tmp/winnow-*` directory (mode `0700`, file `0600`, written atomically) or in `WINNOW_STATUS_DIR` if you set one; that directory must already exist, be owned by the container user and not be group/world accessible or a symlink, otherwise the runner exits `1`. The Docker `HEALTHCHECK` runs `winnow-health`, which reads only that file: it never contacts Immich or Frigate and never loads a model. It reports healthy only when exactly one status file belongs to a live runner (PID plus process start time, so a reused PID does not count), the mode matches `CRON_SCHEDULE`, the phase is appropriate for that mode and the heartbeat (refreshed every 10 s, also during a run) is under 120 s old. Missing, stale, symlinked, wrongly owned or permissioned, malformed or ambiguous status is unhealthy. Health is liveness only: a failed last run stays healthy, and `winnow-health` prints that the last run failed. Use the logs and run exit statuses for run success.
+The runner keeps a private status file in an app-owned `/tmp/winnow-*` directory (mode `0700`, file `0600`, written atomically) or in `WINNOW_STATUS_DIR` if you set one; that directory must already exist, be owned by the container user and not be group/world accessible or a symlink, otherwise the runner exits `1`. The Docker `HEALTHCHECK` runs `winnow-health`, which reads only that file and `/proc/<pid>/stat` (for process identity): it never contacts Immich or Frigate and never loads a model. It reports healthy only when exactly one status file belongs to a live runner (PID plus process start time, so a reused PID does not count), the mode matches `CRON_SCHEDULE`, the phase is appropriate for that mode and the heartbeat (refreshed every 10 s, also during a run) is at most 120 s old. Missing, stale, symlinked, wrongly owned or permissioned, malformed or ambiguous status is unhealthy. Health is liveness only: a failed last run stays healthy, and `winnow-health` prints that the last run failed. Use the logs and run exit statuses for run success.
 
 Set `WINNOW_HTTP_PORT` (for example `9108`) to also serve two read-only pages from the runner. They are off by default, need no login and contain no names, IDs, URLs or settings; still, publish the port only on a trusted network.
 
@@ -245,7 +246,7 @@ True/false settings accept `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` and `on`
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `STRATEGY` | `adaptive` | `adaptive` — embedding-based diversity selection, stops when candidates become redundant; `standard` — up to 30 images; `broad` — up to 100 images. Unattended runs are also capped by `MAX_AUTO_IMAGES` (default 5), so raise that to get more |
+| `STRATEGY` | `adaptive` | `adaptive` (legacy alias: `auto`) — embedding-based diversity selection, stops when candidates become redundant; `standard` — up to 30 images; `broad` — up to 100 images; `skip` — skip all people. Unattended runs are also capped by `MAX_AUTO_IMAGES` (default 5), so raise that to get more |
 | `LIMIT` | *(unset)* | Image count — overrides `STRATEGY`, and is capped by `MAX_AUTO_IMAGES` in the same way |
 | `AUTO_MODE` | *(auto)* | Skip interactive prompts and process all people unattended — auto-detected when no TTY is present (Docker, cron); set `true` to force in a terminal |
 | `VERBOSE` | `false` | Write DEBUG messages to the console and `winnow.log`; otherwise both start at INFO |
@@ -339,7 +340,11 @@ uv sync --extra cpu        # or: gpu (NVIDIA), rocm (AMD), intel (Arc / iGPU)
 uv run --extra cpu winnow  # use the same extra
 ```
 
-Choose the extra that matches your hardware; without one, inference runs on the CPU. For `gpu`, then run `uv sync --extra gpu --reinstall-package onnxruntime-gpu`, because the CPU runtime that InsightFace installs overwrites some of the same files.
+Choose the extra that matches your hardware; without one, inference runs on the CPU. Because InsightFace also pulls in the CPU ONNX Runtime (which shares files with the accelerated builds), reinstall the accelerated package last for `gpu`, `rocm` or `intel`:
+
+- `gpu`: `uv sync --extra gpu --reinstall-package onnxruntime-gpu`
+- `intel`: `uv sync --extra intel --reinstall-package onnxruntime-openvino`
+- `rocm`: `uv sync --extra rocm --reinstall-package onnxruntime-rocm` and then `python scripts/docker/fix-rocm-onnxruntime.py <venv>/lib/python3.13/site-packages/onnxruntime/capi` (see `Dockerfile` for details)
 
 Requires Python 3.13+ and [uv](https://astral.sh/uv). An NVIDIA, AMD, or Intel GPU is recommended — CPU mode works but embedding computation is slower.
 

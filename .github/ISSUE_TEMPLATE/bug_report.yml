@@ -14,10 +14,11 @@ body:
       label: Image tag
       description: Which winnow image are you running?
       options:
-        - ":latest (NVIDIA CUDA)"
+        - ":latest (CPU only, amd64 + arm64)"
+        - ":gpu (NVIDIA CUDA)"
         - ":rocm (AMD)"
         - ":intel (Intel Arc / iGPU)"
-        - ":cpu (CPU only)"
+        - ":cpu (CPU only, alias of :latest)"
         - "Local install (uv)"
     validations:
       required: true
