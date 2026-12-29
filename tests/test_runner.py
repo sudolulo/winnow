@@ -514,6 +514,35 @@ def test_status_write_failure_is_visible_and_not_fatal(base, monkeypatch, caplog
     writer.close()
 
 
+def test_failed_status_update_keeps_last_record_and_heartbeat_recovers(base, monkeypatch):
+    from winnow import runner
+
+    writer = _writer(base)
+    try:
+        _write(writer, phase="running")
+        path = Path(writer.directory) / "status.json"
+        previous = path.read_bytes()
+
+        def fail(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runner.os, "replace", fail)
+            _write(writer, phase="idle", heartbeat=T0 + 1)
+
+        assert path.read_bytes() == previous
+        assert list(path.parent.iterdir()) == [path]
+        assert _health(base, now=T0 + 1)[0]
+
+        writer.beat(T0 + 2)
+        record = json.loads(path.read_text())
+        assert record["phase"] == "idle"
+        assert record["heartbeat"] == T0 + 2
+        assert _health(base, now=T0 + 2)[0]
+    finally:
+        writer.close()
+
+
 def test_cleanup_failure_is_visible_and_joins_heartbeat(base, monkeypatch):
     from winnow import runner
 

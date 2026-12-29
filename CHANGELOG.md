@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Smaller local InsightFace footprint**: local `FaceAnalysis` loads only `allowed_modules=["detection", "recognition"]`, skipping unused `2d106det`, `1k3d68`, and `genderage` ONNX models (~40% less local RAM/VRAM).
 - **Documentation matches current behaviour**: the README, `compose.yml` and `.env.example` now say that the Immich ML backend does not align crops, that local models are unloaded between scheduled runs, and that `RESET_PERSON` also deletes winnow's files in Frigate. The bundled `compose.yml` uses `STRATEGY=adaptive`, the current name for `auto`.
 - Tests now cover unclear answers to Immich merges, crop scaling, the CPU fallback when a GPU model fails to load, and tracker failures after a photo was replaced.
+- Added regression coverage for uncertain Frigate upload listings and recovery after a failed runner status update.
 
 ## [0.7.0] - 2026-12-25
 

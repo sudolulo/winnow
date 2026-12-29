@@ -1,10 +1,37 @@
-"""Target enrichment tests; transports are replaced with local fakes."""
+"""Upload reconciliation and target enrichment with local transport fakes."""
 
 import pytest
 
 from winnow import reconcile
 from winnow.immich_api import FaceData
 from winnow.selection_errors import TargetEnrichmentError
+
+
+@pytest.mark.parametrize(("last_listing", "expected"), [
+    (None, None),
+    (["old.webp", "Alice-123.5.webp"], []),
+    (["old.webp", "Alice-123.5.webp", "Alice_124.5.webp"], ["Alice_124.5.webp"]),
+])
+def test_only_last_listing_can_confirm_missing_upload_or_recover_it(monkeypatch, last_listing, expected):
+    # A failed read is not evidence that the upload was lost, and files added
+    # by hand do not prove that the registration succeeded.
+    answers = iter([["old.webp"], None, ["old.webp", "Alice-123.5.webp"], last_listing])
+    events: list[tuple[str, str | int]] = []
+
+    def list_files(name: str) -> list[str] | None:
+        events.append(("list", name))
+        return next(answers)
+
+    def wait(seconds: int) -> None:
+        events.append(("wait", seconds))
+
+    monkeypatch.setattr(reconcile, "get_frigate_person_files", list_files)
+    monkeypatch.setattr(reconcile, "wait_or_stop", wait)
+    assert reconcile.find_new_files("Alice", {"old.webp"}) == expected
+    assert events == [
+        ("list", "Alice"), ("wait", 1), ("list", "Alice"),
+        ("wait", 2), ("list", "Alice"), ("wait", 4), ("list", "Alice"),
+    ]
 
 
 def test_enrich_replaces_stale_people_with_exact_target_metadata(monkeypatch):
