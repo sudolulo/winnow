@@ -39,7 +39,8 @@ Immich library
       │
       ▼
 4. Compute embeddings from the same preview thumbnails
-   • InsightFace (ArcFace / Buffalo_L) → 512-dim vector
+   • Local InsightFace (ArcFace / Buffalo_L, detection + recognition modules)
+     → 512-dim vector, or remote Immich ML (IMMICH_ML_URL)
       │
       ▼
 5. Clean-up before selection
@@ -199,11 +200,11 @@ The container runs as UID/GID `568`. Only `/app/data`, `/app/frigate_train`, `/a
 
 Schedules use the time zone in `TZ`, for example `TZ=America/New_York`, and follow its daylight saving changes. Without `TZ` the container uses UTC.
 
-In scheduled mode the process (and loaded models) stays resident between runs. The first run after a fresh install downloads InsightFace Buffalo_L (~300 MB); subsequent runs use the cached model from the mounted volume.
+In scheduled mode the process stays resident between runs; local embedding models are unloaded after each run by default (`UNLOAD_MODELS_AFTER_RUN=true`) to release RAM/VRAM while idle. The first run after a fresh install downloads InsightFace Buffalo_L (~300 MB) unless using `IMMICH_ML_URL`; subsequent runs use the cached model from the mounted volume.
 
 #### Runner, health and shutdown
 
-The container entrypoint `exec`s one packaged process, `winnow-runner`, which owns all three lifetimes (`python scheduler.py` still works as a shim for it). The startup run, manual idling and scheduled runs share that process, so models stay loaded. In scheduled mode the next slot is computed from when the previous run *finished*; slots missed during a long run are skipped, not caught up. A failed run is logged with its exit status and later slots still run. An invalid cron expression or true/false setting exits `1` before the runner ever reports healthy. Manual mode no longer uses `sleep infinity`: the runner idles until it is stopped. `TRACE_CROP_SIZE` remains a one-shot debug command in run-once and scheduled modes; in manual mode it is ignored as before.
+The container entrypoint `exec`s one packaged process, `winnow-runner`, which owns all three lifetimes (`python scheduler.py` still works as a shim for it). The startup run, manual idling and scheduled runs share that process; set `UNLOAD_MODELS_AFTER_RUN=false` to keep local models loaded between scheduled runs. In scheduled mode the next slot is computed from when the previous run *finished*; slots missed during a long run are skipped, not caught up. A failed run is logged with its exit status and later slots still run. An invalid cron expression or true/false setting exits `1` before the runner ever reports healthy. Manual mode no longer uses `sleep infinity`: the runner idles until it is stopped. `TRACE_CROP_SIZE` remains a one-shot debug command in run-once and scheduled modes; in manual mode it is ignored as before.
 
 The runner keeps a private status file in an app-owned `/tmp/winnow-*` directory (mode `0700`, file `0600`, written atomically) or in `WINNOW_STATUS_DIR` if you set one; that directory must already exist, be owned by the container user and not be group/world accessible or a symlink, otherwise the runner exits `1`. The Docker `HEALTHCHECK` runs `winnow-health`, which reads only that file: it never contacts Immich or Frigate and never loads a model. It reports healthy only when exactly one status file belongs to a live runner (PID plus process start time, so a reused PID does not count), the mode matches `CRON_SCHEDULE`, the phase is appropriate for that mode and the heartbeat (refreshed every 10 s, also during a run) is under 120 s old. Missing, stale, symlinked, wrongly owned or permissioned, malformed or ambiguous status is unhealthy. Health is liveness only: a failed last run stays healthy, and `winnow-health` prints that the last run failed. Use the logs and run exit statuses for run success.
 
@@ -301,7 +302,7 @@ These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on
 | `OPENVINO_DEVICE` | `CPU` | Intel variant only: set `GPU` to use Arc or iGPU; default runs on CPU |
 | `ENABLE_CACHE` | `true` | Currently has no effect: the embedding cache is bypassed and embeddings are recomputed each run (see the cache note under [Exit status and dry run](#exit-status-and-dry-run)) |
 | `DATA_DIR` | `data` | Path for embedding cache and upload tracker JSON files |
-| `INSIGHTFACE_HOME` | *(system)* | InsightFace model cache path (Buffalo_L) |
+| `INSIGHTFACE_HOME` | `~/.insightface` (`/models/.insightface` in Docker) | InsightFace model cache path (Buffalo_L) |
 
 ### Output
 

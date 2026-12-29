@@ -19,17 +19,17 @@ services:
       # Set AUTO_MODE=true to force auto mode in an interactive terminal.
       # To run interactively: docker exec -it winnow winnow
       # - VERBOSE=true                # DEBUG messages on the console and in winnow.log
-      # STRATEGY: auto = objective diversity (recommended), standard = 30 imgs, broad = 100 imgs
+      # STRATEGY: adaptive = embedding diversity (recommended; legacy alias: auto), standard = 30 imgs, broad = 100 imgs
       # MAX_AUTO_IMAGES (default 5) caps every strategy and LIMIT.
-      - STRATEGY=auto
+      - STRATEGY=adaptive
       # - LIMIT=50                    # Custom image count; overrides STRATEGY preset
 
       # ── People Filtering ──────────────────────────────────────────────────
       # - ONLY_PEOPLE=John,Jane       # Comma-separated; process only these people
       # - SKIP_PEOPLE=Unknown         # Comma-separated; skip these people
-      # - MIN_FACE_COUNT=5            # Skip people with fewer than N assets in Immich
+      # - MIN_FACE_COUNT=3            # Skip people with fewer than N assets in Immich (default: 3)
       # - YEARS_FILTER=10             # Only include images from the last N years (default: 10)
-      # - MERGE_DUPLICATE_PEOPLE=true # Permanently merge Immich people with the same name (cannot be undone)
+      # - MERGE_DUPLICATE_PEOPLE=false # Permanently merge Immich people with the same name (default: false — cannot be undone)
 
       # ── Image Quality ─────────────────────────────────────────────────────
       # - MIN_FACE_WIDTH=90           # Minimum face width in pixels (default: 90)
@@ -42,6 +42,7 @@ services:
       # - MIN_CONFIDENCE=0.7          # Minimum face detection confidence (default: 0.7)
       # - BLUR_THRESHOLD=120.0        # Laplacian blur threshold; lower = accept more blur (default: 120.0)
       # - MAX_AUTO_IMAGES=5           # Max winnow-managed images per person in Frigate (default: 5)
+      # - QUALITY_REPLACEMENT=true    # At cap, replace a weaker tracked image with a better candidate (default: true)
 
       # ── Caching & Models ──────────────────────────────────────────────────
       # - EMBEDDING_BACKEND=auto      # auto (uses immich-ml when IMMICH_ML_URL is set) | local | immich-ml
@@ -49,16 +50,16 @@ services:
       # - IMMICH_ML_MODEL=buffalo_l   # Model name requested from Immich ML (default: buffalo_l)
       # - IMMICH_ML_TIMEOUT=30        # Timeout in seconds for Immich ML requests (default: 30)
       # - UNLOAD_MODELS_AFTER_RUN=true # Release local models between scheduled runs (default: true)
-      # - FORCE_CPU=true              # Disable GPU, fall back to CPU
+      # - FORCE_CPU=true              # Disable GPU, fall back to CPU (default: false)
       # - OPENVINO_DEVICE=GPU         # Intel variant only: use Arc/iGPU instead of CPU (default: CPU)
       # - ENABLE_CACHE=false          # Currently no effect: embedding cache is bypassed
       - DATA_DIR=/app/data
       - INSIGHTFACE_HOME=/models/.insightface
 
       # ── Tracker overrides (one-shot, remove after use) ────────────────────
-      # - DRY_RUN=true                # Preview selection without downloading/uploading
+      # - DRY_RUN=true                # Read-only preview (still reads Immich and may download bounded previews)
       # - RETRY_REJECTED=true         # Re-attempt previously rejected images
-      # - RESET_PERSON=John           # Clear uploaded+rejected history for one person
+      # - RESET_PERSON=John           # Clear uploaded+rejected history for one person (use * for all)
 
       # ── Scheduling ────────────────────────────────────────────────────────
       # CRON_SCHEDULE controls container lifetime:
