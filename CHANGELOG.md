@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Smaller local InsightFace footprint**: local `FaceAnalysis` loads only `allowed_modules=["detection", "recognition"]`, skipping unused `2d106det`, `1k3d68`, and `genderage` ONNX models (~40% less local RAM/VRAM).
 - **Less CPU time and memory per photo**: the quality check of a preview is many times faster with the same scores, and decoding a full-resolution photo holds one full-size copy fewer in memory (about 140 MB less at the peak for 40 megapixels).
 - Running the CPU image no longer logs a warning about a missing GPU; it is now an informational message.
+- **Documentation matches current behaviour**: the README, `compose.yml` and `.env.example` now say that the Immich ML backend does not align crops, that the wrong-person check runs as soon as Frigate has any face, and that `RESET_PERSON` also deletes winnow's files in Frigate.
 
 ### Fixed
 

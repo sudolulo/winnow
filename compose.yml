@@ -5,7 +5,7 @@ services:
     image: ghcr.io/sudolulo/winnow:latest
     container_name: winnow
     # Only variables listed here reach the container. A .env file next to this
-    # one only fills in ${...} values; to set anything else, uncomment it below.
+    # one only fills in ${...} values; to set anything else, uncomment or add it below.
     environment:
       # ── Required ──────────────────────────────────────────────────────────
       - IMMICH_URL=${IMMICH_URL}
@@ -34,7 +34,7 @@ services:
       # ── Image Quality ─────────────────────────────────────────────────────
       # - MIN_FACE_WIDTH=90           # Minimum face width in pixels (default: 90)
       # - FACE_MARGIN=0.15            # Padding around face crop as fraction (default: 0.15)
-      # - ENABLE_FACE_ALIGNMENT=true  # Align face before cropping (default: true)
+      # - ENABLE_FACE_ALIGNMENT=true  # Align face before cropping (default: true; no effect with immich-ml)
       # - USE_FULL_RESOLUTION=true    # Use full-res images vs thumbnails (default: true)
       # - MAX_MEDIA_BYTES=67108864    # Positive response byte cap (64 MiB)
       # - MAX_IMAGE_PIXELS=40000000   # Positive image pixel cap
@@ -59,7 +59,7 @@ services:
       # ── Tracker overrides (one-shot, remove after use) ────────────────────
       # - DRY_RUN=true                # Read-only preview (still reads Immich and may download bounded previews)
       # - RETRY_REJECTED=true         # Re-attempt previously rejected images
-      # - RESET_PERSON=John           # Clear uploaded+rejected history for one person (use * for all)
+      # - RESET_PERSON=John           # Clear history and delete winnow's Frigate files for one person (* = all)
 
       # ── Scheduling ────────────────────────────────────────────────────────
       # CRON_SCHEDULE controls container lifetime:
