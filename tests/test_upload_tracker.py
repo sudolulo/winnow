@@ -1046,3 +1046,22 @@ def test_scoped_mark_preserves_unknown_identity_fields(isolated_cache, filename,
     assert updated["unknown"] == original["by_identity"]["i"]["p"]["unknown"]
     assert updated["person_name"] == "Alicia"
     assert set(updated["asset_ids"]) == {"old", "new"}
+
+
+def test_find_by_crop_dimension_matches_either_side_and_links_the_frigate_file(isolated_cache):
+    from winnow import upload_tracker as ut
+
+    ut.mark_uploaded("wide", "Alice", score=150.0, crop_dims=(112, 90), frigate_score=0.7)
+    ut.record_frigate_file("Alice", "first.webp", "wide")
+    ut.record_frigate_file("Alice", "second.webp", "wide")
+    ut.mark_uploaded("tall", "Bob", crop_dims=(80, 112))  # never scored or mapped
+    ut.mark_uploaded("other", "Bob", crop_dims=(111, 113))
+    ut.mark_uploaded("unsized", "Bob")
+
+    assert ut.find_by_crop_dimension(112) == [
+        {"person": "Alice", "asset_id": "wide", "width": 112, "height": 90,
+         "blur_score": 150.0, "frigate_score": 0.7, "frigate_filename": "first.webp"},
+        {"person": "Bob", "asset_id": "tall", "width": 80, "height": 112,
+         "blur_score": None, "frigate_score": None, "frigate_filename": None},
+    ]
+    assert ut.find_by_crop_dimension(500) == []

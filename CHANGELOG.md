@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Documentation matches current behaviour**: the README, `compose.yml` and `.env.example` now say that the Immich ML backend does not align crops, that local models are unloaded between scheduled runs, and that `RESET_PERSON` also deletes winnow's files in Frigate. The bundled `compose.yml` uses `STRATEGY=adaptive`, the current name for `auto`.
 - Tests now cover unclear answers to Immich merges, crop scaling, the CPU fallback when a GPU model fails to load, and tracker failures after a photo was replaced.
 - Added regression coverage for uncertain Frigate upload listings and recovery after a failed runner status update.
+- Tests now cover how many photos a run may select under `MAX_AUTO_IMAGES`, unusable numeric settings, and the `TRACE_CROP_SIZE` lookup.
 
 ### Fixed
 

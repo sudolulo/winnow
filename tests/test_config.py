@@ -146,3 +146,22 @@ def test_immich_url_is_trimmed(monkeypatch, tmp_path, source):
         cfg.interactive_setup()
     assert cfg.IMMICH_URL == "http://test:2283"
     config._Config.reset()
+
+
+def test_unusable_numbers_fall_back_to_the_defaults(monkeypatch, tmp_path, caplog):
+    from winnow.config import _Config
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MAX_AUTO_IMAGES", "five")
+    monkeypatch.setenv("MIN_CONFIDENCE", "70%")
+    monkeypatch.setenv("FRIGATE_SCORE_CEILING", "high")
+    monkeypatch.setenv("MIN_FACE_WIDTH", " ")
+    monkeypatch.setenv("YEARS_FILTER", "-1")  # would put the cutoff in the future and drop every photo
+    _Config.reset()
+    cfg = _Config()
+    assert (cfg.MAX_AUTO_IMAGES, cfg.MIN_CONFIDENCE, cfg.FRIGATE_SCORE_CEILING) == (5, 0.7, None)
+    assert (cfg.MIN_FACE_WIDTH, cfg.YEARS_FILTER) == (90, 10)
+    for name in ("MAX_AUTO_IMAGES", "MIN_CONFIDENCE", "FRIGATE_SCORE_CEILING", "YEARS_FILTER"):
+        assert name in caplog.text
+    assert "MIN_FACE_WIDTH" not in caplog.text  # blank means unset
+    _Config.reset()

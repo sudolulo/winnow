@@ -476,3 +476,41 @@ def test_person_name_at_cap_is_not_markup(selection_scenario, monkeypatch, capsy
     monkeypatch.setattr(jobs, "select_diverse_assets", lambda *a, **k: [])
     assert jobs.auto_configure([{"id": "p1", "name": name}]) == []
     assert name in capsys.readouterr().out
+
+
+# --- Per-person upload budget --------------------------------------------------
+
+
+@pytest.mark.parametrize("strategy,tracked,replace,expected", [
+    ("auto", 0, False, ["auto"]),  # a first run may stop early by itself
+    ("auto", 3, False, [2]),  # later runs only fill what is left of MAX_AUTO_IMAGES=5
+    ("standard", 0, False, [5]),
+    ("standard", 3, True, [2]),
+    ("auto", 5, False, []),
+    ("standard", 5, True, [30]),  # at the cap any photo may be an improvement
+    ("skip", 0, False, []),
+])
+def test_selection_budget_is_the_room_left_under_the_cap(
+    selection_scenario, monkeypatch, strategy, tracked, replace, expected,
+):
+    jobs = selection_scenario.jobs
+    monkeypatch.setenv("STRATEGY", strategy)
+    monkeypatch.setattr(jobs, "is_embedding_available", lambda: True)
+    monkeypatch.setattr(jobs.Config, "QUALITY_REPLACEMENT", replace)
+    monkeypatch.setattr(jobs, "get_person_summary", lambda: {
+        # Only mapped files use the budget, not Frigate's own count.
+        "Alice": {"frigate_files": {f"{i}.webp": str(i) for i in range(tracked)}, "frigate_count": 50},
+    })
+    limits = []
+    monkeypatch.setattr(jobs, "_build_job", lambda person, assets, limit, *a, **k: limits.append(limit))
+    jobs.auto_configure([{"id": "p1", "name": "Alice"}])
+    assert limits == expected
+
+
+@pytest.mark.parametrize("has_embedding,expected", [(True, ("auto", "smart")), (False, (30, "time"))])
+@pytest.mark.parametrize("limit", ["0", "-4"])
+def test_limit_that_is_not_positive_is_ignored(monkeypatch, limit, has_embedding, expected):
+    from winnow.jobs import _resolve_strategy
+
+    monkeypatch.setenv("LIMIT", limit)
+    assert _resolve_strategy("auto", has_embedding) == expected
