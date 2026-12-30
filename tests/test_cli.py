@@ -566,6 +566,29 @@ def test_merge_survivor_uses_fetched_counts_and_is_never_guessed(monkeypatch, of
     assert outcome.errors == ([] if merges else ["merge_failed"])
 
 
+@pytest.mark.parametrize("invalid", [True, -1])
+def test_invalid_inline_count_excludes_group_even_after_other_merge(monkeypatch, offline_cli, invalid):
+    offline_cli.MERGE_DUPLICATE_PEOPLE = True
+    people = [{"id": "a1", "name": "Alice", "assetCount": invalid},
+              {"id": "a2", "name": "Alice", "assetCount": 3},
+              {"id": "b1", "name": "Bob", "assetCount": 0},
+              {"id": "b2", "name": "Bob", "assetCount": 1}]
+    merges = []
+    monkeypatch.setattr(cli, "merge_people", lambda *args: merges.append(args) or True)
+    monkeypatch.setattr(cli, "get_people", lambda: [people[0], people[1], people[3]])
+    outcome = cli.RunOutcome()
+    selected = cli._handle_duplicate_people(people, outcome=outcome)
+    assert merges == [("b2", ["b1"])]
+    assert selected == [people[3]]
+    assert outcome.errors == ["merge_failed"]
+
+
+def test_invalid_inline_count_never_selects_a_guess_in_dry_run(offline_cli):
+    people = [{"id": "a", "name": "Alice", "assetCount": "9"},
+              {"id": "b", "name": "Alice", "assetCount": "10"}]
+    assert cli._handle_duplicate_people(people, dry_run=True) == []
+
+
 def test_failed_merge_is_an_error_not_clean(monkeypatch, offline_cli):
     offline_cli.MERGE_DUPLICATE_PEOPLE = True
     monkeypatch.setattr(cli, "get_people", lambda: [
@@ -784,6 +807,28 @@ def test_duplicate_names_are_not_markup(monkeypatch, offline_cli, capsys, merge)
     monkeypatch.setattr(cli, "get_people", lambda: [])
     cli._handle_duplicate_people([{"id": "[/a]", "name": ODD_NAME}, {"id": "[/c]", "name": ODD_NAME}])
     assert ODD_NAME in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("url", ["https://dummy:private@immich.test", "https://immich.test/?private#fragment"])
+def test_server_and_trace_hide_unsafe_immich_urls(monkeypatch, offline_cli, capsys, url):
+    offline_cli.IMMICH_URL = url
+    monkeypatch.setenv("IMMICH_URL", url)
+    monkeypatch.setattr(cli, "get_people", lambda: [])
+    monkeypatch.setattr(cli, "find_by_crop_dimension", lambda size: [
+        {"person": "Alice", "width": 112, "height": 112, "asset_id": "asset-1"}])
+    assert cli.main() == 0
+    assert cli._handle_trace_crop("112") == 0
+    out = capsys.readouterr().out
+    assert "asset-1" in out
+    assert not any(value in out for value in ("dummy", "private", "fragment"))
+
+
+def test_trace_keeps_an_ordinary_immich_photo_link(monkeypatch, offline_cli, capsys):
+    monkeypatch.setenv("IMMICH_URL", "https://immich.test:2283/base/")
+    monkeypatch.setattr(cli, "find_by_crop_dimension", lambda size: [
+        {"person": "Alice", "width": 112, "height": 112, "asset_id": "asset-1"}])
+    assert cli._handle_trace_crop("112") == 0
+    assert "https://immich.test:2283/base/photos/asset-1" in capsys.readouterr().out
 
 
 def test_tracked_names_are_not_markup(monkeypatch, offline_cli, capsys):

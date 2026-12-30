@@ -475,7 +475,7 @@ def _register_crop(
     the person's folder is compared with ``before`` first. It is sent again only
     when that shows nothing new. A 4xx other than 429 is final.
 
-    Returns (_ACCEPTED, the new file if a listing had to prove it, else None),
+    Returns (_ACCEPTED, None) only on a successful HTTP response,
     (_REJECTED, problem) for a verdict on the photo, or (_FAILED, problem).
     """
     problem = ""
@@ -501,11 +501,10 @@ def _register_crop(
                 return (_REJECTED if permanent else _FAILED), problem
         logger.warning("Upload attempt %s/%s for %s: %s, checking whether Frigate kept it",
                        attempt, _REGISTER_ATTEMPTS, fname, problem)
-        new = find_new_files(name, before)
-        if new is None or len(new) > 1:
+        # Even one new file could belong to another writer. The listing can
+        # rule out a retry, but cannot prove acceptance or authorize deletion.
+        if find_new_files(name, before) != []:
             return _FAILED, f"{problem}; could not tell whether Frigate kept it, so not sent again"
-        if new:
-            return _ACCEPTED, new[0]
     return _FAILED, f"{problem} (after {_REGISTER_ATTEMPTS} attempts)"
 
 
@@ -517,8 +516,7 @@ def upload_to_frigate(jobs: list[dict]) -> RunOutcome:
     saves both before the next upload. A replaced file is deleted only after that.
 
     The returned outcome records ``uploaded`` immediately after an observed
-    successful registration (a response, or the new file in the person's folder
-    when the response was lost), before any fallible local bookkeeping.
+    successful registration response, before any fallible local bookkeeping.
     That is observed HTTP acceptance, not durable remote ownership. Ordinary
     exceptions never discard earlier acceptances; KeyboardInterrupt/SystemExit
     propagate. After a cooperative stop no further request (retry, recognition,
@@ -946,7 +944,7 @@ def _upload_to_frigate(jobs: list[dict], outcome: RunOutcome) -> None:
 
                     # Map the new file now, so an interruption cannot leave it unknown.
                     mapped = False
-                    new_files = [detail] if detail else find_new_files(name, before)
+                    new_files = find_new_files(name, before)
                     if new_files is not None and len(new_files) == 1:
                         batch_files.add(new_files[0])
                         try:

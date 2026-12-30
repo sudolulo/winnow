@@ -165,6 +165,25 @@ def test_failed_replacements_keep_every_old_file_and_mapping(world):
     assert sorted(world.saved().values()) == ["old", "older"]
 
 
+@pytest.mark.parametrize("failure", ["timeout", 503])
+def test_failed_replacement_does_not_claim_another_writers_file(world, failure):
+    world.seed("old", "older")
+
+    def another_writer_registers():
+        world.frigate.save("Alice")
+        if failure == "timeout":
+            raise requests.ReadTimeout
+        return Response(failure, {"success": False})
+
+    world.frigate.register = [another_writer_registers]
+    assert world.run(world.job("new")) == [("new", "retryable_failure", "upload_failed")]
+    assert world.frigate.registered() == ["Alice"]
+    assert world.frigate.faces["Alice"] == ["old.webp", "older.webp", "Alice_1001.5.webp"]
+    assert world.saved() == {"old.webp": "old", "older.webp": "older"}
+    assert ut.load_uploaded_ids() == {"old", "older"}
+    assert ut.get_superseded_files("Alice") == []
+
+
 def test_unconfirmed_replacement_keeps_the_old_file_and_stops_replacing(world):
     world.seed("old", "older")
 
@@ -323,13 +342,11 @@ def test_photos_of_one_batch_do_not_compete_with_each_other(world):
 
 
 @pytest.mark.parametrize("answers, sent, result", [
-    (["lost"], 1, ("a", "uploaded", "http_accepted")),
     (["timeout", 200], 2, ("a", "uploaded", "http_accepted")),
     ([503, 200], 2, ("a", "uploaded", "http_accepted")),
     ([429, 200], 2, ("a", "uploaded", "http_accepted")),
     ([400], 1, ("a", "retryable_failure", "upload_failed")),
     ([403], 1, ("a", "retryable_failure", "upload_failed")),
-    ([500, "lost"], 2, ("a", "uploaded", "http_accepted")),
 ])
 def test_upload_is_only_sent_again_when_frigate_did_not_keep_it(world, answers, sent, result):
     world.frigate.register = list(answers)
@@ -339,6 +356,15 @@ def test_upload_is_only_sent_again_when_frigate_did_not_keep_it(world, answers, 
     assert len(kept) == (result[1] == "uploaded")
     if kept:
         assert world.saved() == {kept[0]: "a"}
+
+
+@pytest.mark.parametrize("answers", [["lost"], [500, "lost"]])
+def test_lost_answer_leaves_even_a_saved_crop_unclaimed(world, answers):
+    world.frigate.register = list(answers)
+    assert world.run(world.job("a")) == [("a", "retryable_failure", "upload_failed")]
+    assert len(world.frigate.registered()) == len(answers)
+    assert len(world.frigate.faces["Alice"]) == 1
+    assert ut.get_tracked_frigate_filenames("Alice") == ut.load_uploaded_ids() == set()
 
 
 @pytest.mark.parametrize("evidence", ["two files", "listing down"])

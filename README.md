@@ -250,7 +250,7 @@ True/false settings accept `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` and `on`
 
 Structured search is used on stable Immich v3.4.2 and later (checked against the v3.4.2 and v4.0.1 sources). Older, prerelease or undetectable versions use the legacy search contract. Both paths retain client-side filtering using the selected cutoff.
 
-> **Duplicate people detection** — winnow warns at startup if the same name appears on multiple Immich person records (a common side-effect of Immich's face clustering creating separate pools for the same individual). By default (`false`) it logs the duplicates, keeps only the person with the most assets, and skips the rest — no data is changed. Set `MERGE_DUPLICATE_PEOPLE=true` to permanently merge each duplicate group inside Immich (the person with the most assets absorbs the others; if the counts cannot be read, that group is not merged and the run reports an error). **This modifies Immich and cannot be undone.** Only enable it once you've verified the duplicates are actually the same person.
+> **Duplicate people detection** — winnow warns at startup if the same name appears on multiple Immich person records (a common side-effect of Immich's face clustering creating separate pools for the same individual). By default (`false`) it logs the duplicates, keeps only the person with the most assets, and skips the rest — no data is changed. If a group's asset counts are missing or invalid, winnow skips the entire group rather than guessing. Set `MERGE_DUPLICATE_PEOPLE=true` to permanently merge each duplicate group inside Immich (the person with the most assets absorbs the others; skipped groups count as errors in merge mode). **This modifies Immich and cannot be undone.** Only enable it once you've verified the duplicates are actually the same person.
 
 ### Image Quality
 
@@ -384,7 +384,7 @@ Every run ends with a summary of what was staged, uploaded, skipped, rejected or
 
 - Do not run two instances at once. Nothing prevents a manual run from overlapping a scheduled one.
 - Frigate does not return the filename of an upload, so winnow works it out from the folder listing. If something else adds faces for the same person at the same moment, those uploads stay unmapped and cannot be replaced later.
-- After a timeout or server error, winnow checks for about 7 seconds whether Frigate kept the image before sending it again. If Frigate saves it later than that, a duplicate is possible.
+- After a timeout or server error, winnow checks the folder for up to about 7 seconds. It retries once only if no new registered files appear. Even one new file could belong to another writer, so without a successful response winnow leaves it unmapped, keeps the old image and reports `upload_failed`. A later run may upload a duplicate if Frigate actually saved the first copy.
 - `RESET_PERSON` clears the tracker even if Frigate fails to delete the files. Remove those files in Frigate's UI.
 
 ---

@@ -21,8 +21,8 @@ def find_new_files(person_name: str, before: set[str]) -> list[str] | None:
     """Files registered for a person since ``before`` was listed.
 
     Frigate does not return the filename of an upload, so the caller compares
-    listings: exactly one new file is the upload just sent, more than one cannot
-    be told apart. Waits a bounded time for the first new file to appear.
+    listings after an accepted upload. A listing alone cannot establish who
+    registered a file. Waits a bounded time for the first new file to appear.
     Returns None when the folder could not be listed at the last attempt.
 
     The first listing runs even after a stop: it accounts for an upload that was

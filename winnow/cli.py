@@ -44,6 +44,14 @@ not that winnow durably owns the remote file.
 """
 
 
+def _display_immich_url(raw: str | None) -> str:
+    """Omit unsafe base URLs rather than printing credentials, queries or fragments."""
+    url = clean_url(raw)
+    if not url.startswith(("http://", "https://")) or any(c in "@?#" or not c.isprintable() for c in url):
+        return ""
+    return url
+
+
 def _handle_trace_crop(size_str: str) -> int:
     """Print tracker records whose crop dimension matches the given pixel size."""
     try:
@@ -52,7 +60,7 @@ def _handle_trace_crop(size_str: str) -> int:
         rprint(f"[bold red]TRACE_CROP_SIZE must be an integer, got: {escape(repr(size_str))}[/bold red]")
         return 1
 
-    immich_url = clean_url(os.environ.get("IMMICH_URL"))
+    immich_url = _display_immich_url(os.environ.get("IMMICH_URL"))
     try:
         matches = find_by_crop_dimension(size)
     except Exception as exc:
@@ -100,6 +108,7 @@ def _handle_duplicate_people(
     Immich via its API (permanently combines the face records), then
     re-fetches the people list so the rest of the run sees the merged state.
     A dry run never merges: it uses the nonmutating largest-only selection.
+    All modes skip a group if a count is unavailable or invalid.
     A failed merge is recorded on ``outcome``; a failed re-fetch after any
     applied merge raises ``PostMergeReadError``.
     """
@@ -115,39 +124,40 @@ def _handle_duplicate_people(
     if not duplicates:
         return people
 
-    # Immich's people list has no counts, and "largest" decides which record survives.
-    uncounted = set()
+    # Both inline and fetched counts decide which record survives. Never
+    # rank a group with incomplete counts, even after a successful re-fetch.
+    skip_ids = set()
+    ranked = {}
     for name, ps in duplicates.items():
         for p in ps:
-            if p.get("assetCount") is None:
+            count = p.get("assetCount")
+            if count is None:
                 count = fetch_person_asset_count(p["id"])
-                if count is None:
-                    uncounted.add(name)
-                p["assetCount"] = count or 0
-
-    def _smaller_duplicate_ids(groups: dict) -> set[str]:
-        """IDs of all but the largest person in each duplicate group."""
-        return {
-            pid
-            for ps in groups.values()
-            for p in sorted(ps, key=lambda x: x.get("assetCount", 0), reverse=True)[1:]
-            if (pid := p.get("id"))
-        }
-
-    skip_ids = _smaller_duplicate_ids(duplicates)
+            if type(count) is not int or count < 0:
+                skip_ids.update(person["id"] for person in ps)
+                rprint(f"  [red]Skipping {escape(repr(name))}: missing or invalid Immich asset count[/red]")
+                if outcome is not None and Config.MERGE_DUPLICATE_PEOPLE and not dry_run:
+                    outcome.run_error("merge_failed")
+                break
+            p["assetCount"] = count
+        else:
+            ranked[name] = sorted(ps, key=lambda person: person["assetCount"], reverse=True)
+            skip_ids.update(person["id"] for person in ranked[name][1:])
 
     def _excl(lst: list[dict]) -> list[dict]:
         return [p for p in lst if p.get("id") not in skip_ids]
 
+    if not ranked:
+        return _excl(people)
+
     if not Config.MERGE_DUPLICATE_PEOPLE or dry_run:
         rprint("\n[bold yellow]⚠  Duplicate person names detected in Immich:[/bold yellow]")
-        for name, ps in sorted(duplicates.items()):
-            ordered = sorted(ps, key=lambda x: x.get("assetCount", 0), reverse=True)
+        for name, ordered in sorted(ranked.items()):
             entries = ", ".join(
                 f"[dim]{escape((p.get('id') or '?')[:8])}…[/dim] ({p.get('assetCount', 0)} assets)"
                 for p in ordered
             )
-            rprint(f"  [yellow]{escape(name)}[/yellow] → {len(ps)} people: {entries}")
+            rprint(f"  [yellow]{escape(name)}[/yellow] → {len(ordered)} people: {entries}")
             skipped = ordered[1:]
             rprint(
                 f"  [dim]  Processing largest only "
@@ -167,14 +177,7 @@ def _handle_duplicate_people(
 
     # Auto-merge: survivor = largest asset count, rest merge into it inside Immich
     merged = 0
-    for name, ps in sorted(duplicates.items()):
-        if name in uncounted:
-            # A merge cannot be undone, so never guess which record should survive.
-            rprint(f"  [red]✗ Not merging {escape(repr(name))}: its asset counts could not be read from Immich[/red]")
-            if outcome is not None:
-                outcome.run_error("merge_failed")
-            continue
-        ordered = sorted(ps, key=lambda x: x.get("assetCount", 0), reverse=True)
+    for name, ordered in sorted(ranked.items()):
         survivor = ordered[0]
         survivor_id = survivor.get("id")
         merge_ids = [pid for p in ordered[1:] if (pid := p.get("id")) is not None]
@@ -201,10 +204,8 @@ def _handle_duplicate_people(
                 " re-fetch failed; nothing else was processed. Rerun to continue.[/bold red]"
             )
             raise PostMergeReadError("people re-fetch failed after merge") from error
-        # Filter out the smaller duplicate from any group whose merge failed — those
-        # IDs still exist in Immich and would produce two jobs for the same folder.
-        # IDs from groups that merged successfully are already gone from Immich, so
-        # this filter is a no-op for them.
+        # Keep unranked groups and smaller duplicates out of job selection
+        # even when merging another group caused us to read the list again.
         return _excl(fresh)
 
     # All merges failed — fall back to local deduplication (keep largest per name) so
@@ -343,7 +344,7 @@ def _run(outcome: RunOutcome) -> None:
         outcome.run_error("config_invalid")
         return
 
-    rprint(f"Server: [dim]{escape(str(Config.IMMICH_URL))}[/dim]")
+    rprint(f"Server: [dim]{escape(_display_immich_url(Config.IMMICH_URL) or 'redacted')}[/dim]")
     rprint(f"Output: [dim]{escape(str(Config.OUTPUT_DIR))}[/dim]")
 
     if dry_run:

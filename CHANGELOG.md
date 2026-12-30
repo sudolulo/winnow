@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests now cover unclear answers to Immich merges, crop scaling, the CPU fallback when a GPU model fails to load, and tracker failures after a photo was replaced.
 - Added regression coverage for uncertain Frigate upload listings and recovery after a failed runner status update.
 
+### Fixed
+
+- A new file after a failed Frigate registration no longer counts as an accepted upload or triggers deletion of the old image.
+- Duplicate people with missing or invalid asset counts are skipped rather than picking a survivor by guesswork.
+- The server banner and crop trace no longer print Immich URLs containing credentials, queries or fragments.
+
 ## [0.7.0] - 2026-12-25
 
 ### Changed (upgrade notes)
