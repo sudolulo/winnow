@@ -456,3 +456,53 @@ def test_photo_without_a_face_is_still_rejected_rather_than_retried_forever(worl
     assert world.run(world.job("a")) == [("a", "permanent_rejection", "frigate_rejected")]
     assert ut.load_rejected_ids() == {"a"}
     assert world.frigate.registered() == []
+
+
+def test_match_under_the_name_frigate_cleans_is_the_same_person(world):
+    world.frigate.faces = {"J.R": ["manual.webp"]}
+    world.frigate.match = ("J.R", 0.95)
+    assert world.run(world.job("a", name="J.R.")) == [("a", "uploaded", "http_accepted")]
+
+
+# --- 6. Failures that must not look like a clean run ------------------------------
+
+
+def test_unexpected_error_keeps_earlier_uploads_and_is_reported(world):
+    open_dir = executor._open_person_dir
+
+    def fail_for_bob(output_dir, name, **kwargs):
+        if name == "Bob":
+            raise RuntimeError("bug")
+        return open_dir(output_dir, name, **kwargs)
+
+    world.set(executor, "_open_person_dir", fail_for_bob)
+    outcome = executor.upload_to_frigate([world.job("a"), world.job("b", name="Bob")])
+    assert [(o.asset_id, o.status) for o in outcome.assets()] == [("a", "uploaded")]
+    assert outcome.errors == ["upload_aborted"]
+    assert outcome.exit_code(upload_required=True) == 2
+    assert list(world.saved().values()) == ["a"]
+
+
+def test_rejection_that_cannot_be_recorded_is_reported(world):
+    def fail(*args, **kwargs):
+        raise ut.TrackerWriteError("disk full")
+
+    world.frigate.faces = {"Bob": ["manual.webp"]}
+    world.frigate.match = "no face"
+    world.set(executor, "mark_rejected", fail)
+    assert world.run(world.job("a")) == [
+        ("a", "permanent_rejection", "frigate_rejected"), ("a", "failure", "bookkeeping_failed"),
+    ]
+
+
+def test_rejections_that_cannot_be_flushed_are_reported(world):
+    flush = ut.flush_batch
+
+    def fail_for_rejects(filename):
+        flush(filename)
+        if filename == ut.REJECT_TRACKER_FILE:
+            raise ut.TrackerWriteError("disk full")
+
+    world.set(executor, "flush_batch", fail_for_rejects)
+    outcome = executor.upload_to_frigate([world.job("a")])
+    assert outcome.error_entries() == [("id-Alice", None, "bookkeeping_failed")]

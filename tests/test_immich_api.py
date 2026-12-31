@@ -523,7 +523,8 @@ def test_structured_search_rejects_bad_cursor_and_incomplete_page(monkeypatch, b
     monkeypatch.setattr(
         immich_api, "discover_immich_capabilities", lambda: immich_api.ImmichCapabilities((3, 4, 2), True),
     )
-    monkeypatch.setattr(immich_api, "MAX_PAGES", 2)
+    # Only "ceiling" may end at the page limit; the others must stop at the bad page.
+    monkeypatch.setattr(immich_api, "MAX_PAGES", 2 if bad == "ceiling" else 5)
     calls = []
     def request(*a, **kw):
         calls.append(kw)
@@ -543,6 +544,7 @@ def test_structured_search_rejects_bad_cursor_and_incomplete_page(monkeypatch, b
     monkeypatch.setattr(immich_api, "request_same_origin", request)
     with pytest.raises(immich_api.AssetReadError) as error:
         immich_api.fetch_all_assets({"id": "p"})
+    assert len(calls) == 2
     assert error.value.partial_assets[0] == {"id": "a"}
     assert "placeholder" not in caplog.text
 

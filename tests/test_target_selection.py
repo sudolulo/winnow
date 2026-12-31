@@ -263,6 +263,25 @@ def test_every_branch_applies_the_quality_checks(monkeypatch, branch):
     assert sorted(a["id"] for a in result) == [ids[1], ids[3]]
 
 
+def test_fallback_after_a_selection_error_excludes_unusable_crops(monkeypatch):
+    assets = make_assets(5)
+    ids = [a["id"] for a in assets]
+    tiny = FaceData((10, 10, 14, 14), None, 200, 200, face_id="face-tiny")
+    harness = Harness(faces={(ids[0], TARGET): tiny})
+    install(monkeypatch, harness)
+
+    def fail(*args, **kwargs):
+        raise ValueError("selection bug")
+
+    monkeypatch.setattr(diversity, "_dedup_embeddings", fail)
+    diagnostics = []
+
+    result = select(assets, "smart", 2, harness, diagnostics=diagnostics)
+
+    assert [a["id"] for a in result] == [ids[1], ids[4]]
+    assert [(d.asset_id, d.reason) for d in diagnostics] == [(ids[0], "target_crop_unavailable")]
+
+
 def test_unfetchable_preview_stays_eligible_without_embeddings(monkeypatch):
     """As in the smart fallback, only a failed check excludes a photo, not a failed download."""
     assets = make_assets(2)

@@ -85,6 +85,7 @@ def test_get_follows_relative_same_origin_with_auth(monkeypatch):
         "/base/a%252fb",
         "https://user:«redacted»@example.test/base/a",
         "http://[broken",
+        "/base/ne\txt",  # urljoin would silently drop the tab
     ],
 )
 def test_refuses_bad_redirect_before_dispatch(monkeypatch, location):

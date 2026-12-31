@@ -512,6 +512,19 @@ def test_record_and_remove_frigate_file():
     assert "Alice-1000.webp" not in get_person_summary()["Alice"]["frigate_files"]
 
 
+def test_score_is_kept_while_another_file_of_the_same_photo_remains():
+    from winnow import upload_tracker as ut
+
+    ut.mark_uploaded("asset", person_name="Alice", frigate_score=0.6)
+    ut.record_frigate_file("Alice", "first.webp", "asset")
+    ut.record_frigate_file("Alice", "second.webp", "asset")
+    ut.remove_frigate_file("Alice", "first.webp")
+    assert ut.get_most_redundant_mapped_file("Alice") == ("second.webp", "asset", 0.6)
+    ut.remove_frigate_file("Alice", "second.webp")
+    ut.record_frigate_file("Alice", "third.webp", "asset")
+    assert ut.get_most_redundant_mapped_file("Alice") is None
+
+
 def test_remove_nonexistent_frigate_file_is_safe():
     from winnow.upload_tracker import remove_frigate_file
     # Should not raise even if the file was never recorded

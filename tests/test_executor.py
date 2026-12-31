@@ -437,6 +437,26 @@ def test_staging_exception_is_bounded_staging_failed(staging_fixture, monkeypatc
     assert "secret" not in repr(run)
 
 
+def test_unexpected_staging_error_keeps_earlier_people_and_is_reported(staging_fixture, monkeypatch):
+    monkeypatch.setattr(executor, "enrich_asset_with_face_data", lambda asset, person: asset)
+    jobs = [{"person": {"name": "Alice", "id": "p1"}, "assets": [{"id": "a"}], "limit": 1},
+            {"person": {"name": "Bob", "id": "p2"}, "limit": 1}]  # malformed: no assets
+    run = executor.execute_jobs(jobs)
+    assert _assets(run) == [("p1", "a", "staged", "crop_published")]
+    assert run.errors == ["execution_aborted"]
+
+
+def test_confidence_equal_to_the_minimum_is_accepted(staging_fixture, monkeypatch):
+    monkeypatch.setattr(executor.Config, "MIN_CONFIDENCE", 0.7)
+    monkeypatch.setattr(executor, "enrich_asset_with_face_data", lambda asset, person: asset)
+    assets = [{"id": "below", "face_confidence": 0.69}, {"id": "equal", "face_confidence": 0.7}]
+    run = executor.execute_jobs([{"person": {"name": "Alice", "id": "p"}, "assets": assets, "limit": 2}])
+    assert _assets(run) == [
+        ("p", "below", "skipped", "low_confidence"), ("p", "equal", "staged", "crop_published"),
+    ]
+    assert [args for args, _ in staging_fixture.rejected] == [("below",)]
+
+
 def test_download_failure_is_retryable_not_clean(staging_fixture, monkeypatch):
     monkeypatch.setattr(executor, "enrich_asset_with_face_data", lambda asset, person: asset)
     monkeypatch.setattr(executor, "fetch_full_image", lambda asset_id: None)
