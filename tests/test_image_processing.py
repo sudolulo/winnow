@@ -160,3 +160,54 @@ def test_failed_save_leaves_no_partial_crop(monkeypatch, tmp_path):
             Image.new("RGB", (100, 50)), _face_asset((10, 10, 40, 40)), {"id": "p"}, str(tmp_path), 0, 1,
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def _norm_crop_fails(image, landmarks):
+    raise ValueError("degenerate landmarks")
+
+
+@pytest.mark.parametrize("kps,detector_error", [
+    (None, RuntimeError("onnxruntime failed")),
+    (None, None),
+    (np.zeros((4, 2)), None),
+    (np.zeros((5, 2)), None),  # usable shape, but norm_crop fails
+])
+def test_failed_alignment_still_saves_the_bounding_box_crop(monkeypatch, tmp_path, kps, detector_error):
+    module = types.ModuleType("insightface.utils.face_align")
+    module.norm_crop = _norm_crop_fails
+    monkeypatch.setitem(sys.modules, "insightface.utils", types.ModuleType("insightface.utils"))
+    monkeypatch.setitem(sys.modules, "insightface.utils.face_align", module)
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", True)
+    monkeypatch.setattr(processing.Config, "FACE_MARGIN", 0.1)
+
+    def detect(_image):
+        if detector_error:
+            raise detector_error
+        return [types.SimpleNamespace(bbox=(30, 30, 90, 90), kps=kps)]
+
+    asset = {"id": "a", "people": [{"id": "p", "faces": [{
+        "boundingBoxX1": 100, "boundingBoxY1": 100, "boundingBoxX2": 160, "boundingBoxY2": 160,
+    }]}]}
+    result = processing.process_face_mode(
+        Image.new("RGB", (300, 300)), asset, {"id": "p"}, str(tmp_path), 1, 1,
+        types.SimpleNamespace(get=detect),
+    )
+    assert result == (72, 72)
+    assert [path.name for path in tmp_path.iterdir()] == ["1.jpg"]
+    with Image.open(tmp_path / "1.jpg") as saved:
+        assert saved.size == (72, 72)
+
+
+def test_immich_landmarks_are_scaled_to_the_photo_before_alignment(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(processing.Config, "ENABLE_FACE_ALIGNMENT", True)
+    monkeypatch.setattr(
+        processing, "align_face", lambda image, points: seen.append(points) or Image.new("RGB", (112, 112)),
+    )
+    asset = {"id": "a", "people": [{"id": "p", "faces": [{
+        "boundingBoxX1": 10, "boundingBoxY1": 10, "boundingBoxX2": 40, "boundingBoxY2": 40,
+        "imageWidth": 100, "imageHeight": 50, "landmarks": [[10, 20]] * 5,
+    }]}]}
+    result = processing.process_face_mode(Image.new("RGB", (200, 200)), asset, {"id": "p"}, str(tmp_path), 1, 1)
+    assert result == (112, 112)
+    assert seen == [[[20, 80]] * 5]

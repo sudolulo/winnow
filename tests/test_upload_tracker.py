@@ -1078,3 +1078,72 @@ def test_find_by_crop_dimension_matches_either_side_and_links_the_frigate_file(i
          "blur_score": None, "frigate_score": None, "frigate_filename": None},
     ]
     assert ut.find_by_crop_dimension(500) == []
+
+
+@pytest.mark.parametrize("data", [
+    {"uploaded_asset_ids": "abc"},
+    {"by_person": {"Alice": {"asset_ids": "abc"}}},
+    {"by_person": {"Alice": {"frigate_files": ["a.webp"]}}},
+    {"by_person": {"Alice": {"frigate_files": {"a.webp": 1}}}},
+    {"by_person": {"Alice": {"frigate_count": -1}}},
+    {"eligibility_schema_version": 1, "by_identity": {"i": []}},
+    {"eligibility_schema_version": 1, "by_identity": {"i": {"": {"person_name": "Alice", "asset_ids": []}}}},
+])
+def test_damaged_tracker_fields_stop_the_write_and_keep_the_file(isolated_cache, data):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    raw = json.dumps(data).encode()
+    path.write_bytes(raw)
+    with pytest.raises(ut.TrackerReadError):
+        ut.mark_uploaded("new", "Alice")
+    assert path.read_bytes() == raw
+    assert ut._lock_depth == 0
+
+
+def test_dangling_tracker_link_is_an_error_not_an_empty_history(isolated_cache):
+    """An unmounted volume behind a symlink must not make every photo look new."""
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.symlink_to(isolated_cache / "unmounted" / "tracker.json")
+    with pytest.raises(ut.TrackerReadError, match="dangling"):
+        ut.load_uploaded_ids()
+    with pytest.raises(ut.TrackerReadError, match="dangling"):
+        ut.mark_uploaded("new", "Alice")
+    assert path.is_symlink()
+
+
+def test_tracker_replaced_by_a_dangling_link_mid_batch_keeps_pending_marks(isolated_cache):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / ut.UPLOAD_TRACKER_FILE
+    path.write_text('{"by_person": {"Alice": ["old"]}}')
+    ut.begin_batch(ut.UPLOAD_TRACKER_FILE)
+    ut.mark_uploaded("pending", "Alice")
+    path.unlink()
+    path.symlink_to(isolated_cache / "unmounted" / "tracker.json")
+    with pytest.raises(ut.TrackerReadError, match="dangling"):
+        ut.flush_batch(ut.UPLOAD_TRACKER_FILE)
+    assert path.is_symlink()
+    assert "pending" in ut._cache[str(path)]["by_person"]["Alice"]["asset_ids"]
+    assert str(path) in ut._dirty
+
+
+@pytest.mark.parametrize("filename,flat_key,load", [
+    ("UPLOAD_TRACKER_FILE", "uploaded_asset_ids", "load_uploaded_ids"),
+    ("REJECT_TRACKER_FILE", "rejected_asset_ids", "load_rejected_ids"),
+])
+def test_reset_person_frees_only_their_photos_from_the_legacy_list(isolated_cache, filename, flat_key, load):
+    from winnow import upload_tracker as ut
+
+    path = isolated_cache / getattr(ut, filename)
+    path.write_text(json.dumps({
+        flat_key: ["a1", "b1", "unattributed"], "by_person": {"Alice": ["a1"], "Bob": ["b1"]},
+    }))
+    ut.reset_person("Alice")
+    ut._cache.clear()
+    assert getattr(ut, load)() == {"b1", "unattributed"}
+    data = json.loads(path.read_text())
+    assert data[flat_key] == ["b1", "unattributed"]
+    assert data["by_person"] == {"Bob": ["b1"]}
