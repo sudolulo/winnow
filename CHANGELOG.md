@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests now cover how many photos a run may select under `MAX_AUTO_IMAGES`, unusable numeric settings, and the `TRACE_CROP_SIZE` lookup.
 - Tests now cover runs that stop on an unexpected error, rejections that cannot be saved, the fallback after a failed smart selection, and names Frigate changes when it creates a folder.
 - Tests now cover damaged or unreachable upload history files, resetting a person who still has history from older versions, and the plain face crop used when alignment fails.
+- Corrected the development branch's Docker setup, runner health, and CI documentation. Prior art: existing docs syncs #34, #36, and #39.
 
 ### Fixed
 

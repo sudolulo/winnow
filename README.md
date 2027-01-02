@@ -71,9 +71,9 @@ Immich library
       │
       ▼
 9. Deliver — upload crops to Frigate's face registration API
-   ↳ if Frigate already has any face enrolled, of anyone, every crop is
-     scored by Frigate before the first upload; a crop Frigate confidently
-     recognizes as someone else is skipped and reported
+   ↳ with ENABLE_FRIGATE_SCORES on, if Frigate has any face enrolled (even
+     one added by hand), score the person's crops before uploading any of
+     them; skip and report crops confidently recognized as someone else
    ↳ below MAX_AUTO_IMAGES — upload, unless the novelty gate
      (FRIGATE_SCORE_CEILING) determines the candidate is already
      covered by the current training set
@@ -99,12 +99,12 @@ Use one `DATA_DIR` per service pair; reuse across pairs or mixed old/new writers
 
 | Tag | Arch | Acceleration |
 | :-- | :-- | :-- |
-| `:latest`, `:cpu` | amd64 + arm64 | **Default** · CPU only · ~2 GB smaller · no GPU required (pairs well with `IMMICH_ML_URL`) |
-| `:gpu` | amd64 | NVIDIA CUDA 12.9.2 · requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) |
-| `:rocm` | amd64 | AMD ROCm 6.4 · pass `/dev/kfd` + `/dev/dri` · not yet tested on a real GPU |
-| `:intel` | amd64 | Intel Arc / iGPU via OpenVINO · pass `/dev/dri`, set `OPENVINO_DEVICE=GPU` · not yet tested on a real GPU |
+| `:latest`, `:cpu`, `:dev`, `:dev-cpu` | amd64 + arm64 | **Default** · CPU only · ~2 GB smaller · no GPU required (pairs well with `IMMICH_ML_URL`) |
+| `:gpu`, `:dev-gpu` | amd64 | NVIDIA CUDA 12.9.2 · requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) |
+| `:rocm`, `:dev-rocm` | amd64 | AMD ROCm 6.4 · pass `/dev/kfd` + `/dev/dri` · not yet tested on a real GPU |
+| `:intel`, `:dev-intel` | amd64 | Intel Arc / iGPU via OpenVINO · pass `/dev/dri`, set `OPENVINO_DEVICE=GPU` · not yet tested on a real GPU |
 
-The same images, with the same tags, are published to `ghcr.io/sudolulo/winnow` and `git.arch.fyi/flan/winnow`. The examples use the first.
+The same images and tags are published to `ghcr.io/sudolulo/winnow` and `git.arch.fyi/flan/winnow`. Use `:latest` for the latest published CPU release or `:dev` for builds from the development branch. The examples use GHCR.
 
 ### Quick Start
 
@@ -186,7 +186,8 @@ An ARM64 build with `VARIANT` explicitly set to `gpu`, `rocm`, or `intel` stops 
 The image installs winnow as a real wheel (built with the exact, hash-pinned build backend in `build-constraints.txt`) into the locked virtual environment, so the package is imported from `/app/.venv` site-packages; `PYTHONPATH=/app` is no longer set and the source tree is not copied into the image. `/app/scripts/smoke_artifact.py` checks the installed artifact offline (package origin and version, library imports, `--help` of all console scripts) without services, models or network:
 
 ```sh
-docker run --rm --network none --entrypoint /app/.venv/bin/python winnow:cpu /app/scripts/smoke_artifact.py
+docker build -t winnow:cpu .
+docker run --rm --network none --entrypoint /app/.venv/bin/python winnow:cpu /app/scripts/smoke_artifact.py --variant cpu
 ```
 
 The container runs as UID/GID `568`. Only `/app/data`, `/app/frigate_train`, `/app/.if_cache` (legacy `CACHE_DIR`) and `/models` are owned by that user; `/app` and the virtual environment are root-owned and read-only to it. Point `DATA_DIR`/`OUTPUT_DIR` at those paths or at mounted volumes writable by UID 568. Accelerator variants are built but not hardware-tested by this smoke.
@@ -209,7 +210,7 @@ In scheduled mode the process stays resident between runs, but local models are 
 
 The container entrypoint `exec`s one packaged process, `winnow-runner`, which owns all three lifetimes (`python scheduler.py` still works as a shim for it). The startup run, manual idling and scheduled runs share that process. In scheduled mode the next slot is computed from when the previous run *finished*; slots missed during a long run are skipped, not caught up. A failed run is logged with its exit status and later slots still run. An invalid cron expression or true/false setting exits `1` before the runner ever reports healthy. Manual mode no longer uses `sleep infinity`: the runner idles until it is stopped. `TRACE_CROP_SIZE` remains a one-shot debug command in run-once and scheduled modes; in manual mode it is ignored as before.
 
-The runner keeps a private status file in an app-owned `/tmp/winnow-*` directory (mode `0700`, file `0600`, written atomically) or in `WINNOW_STATUS_DIR` if you set one; that directory must already exist, be owned by the container user and not be group/world accessible or a symlink, otherwise the runner exits `1`. The Docker `HEALTHCHECK` runs `winnow-health`, which reads only that file: it never contacts Immich or Frigate and never loads a model. It reports healthy only when exactly one status file belongs to a live runner (PID plus process start time, so a reused PID does not count), the mode matches `CRON_SCHEDULE`, the phase is appropriate for that mode and the heartbeat (refreshed every 10 s, also during a run) is under 120 s old. Missing, stale, symlinked, wrongly owned or permissioned, malformed or ambiguous status is unhealthy. Health is liveness only: a failed last run stays healthy, and `winnow-health` prints that the last run failed. Use the logs and run exit statuses for run success.
+The runner keeps a private status file in an app-owned `/tmp/winnow-*` directory (mode `0700`, file `0600`, written atomically) or in `WINNOW_STATUS_DIR` if you set one; that directory must already exist, be owned by the container user and not be group/world accessible or a symlink, otherwise the runner exits `1`. The Docker `HEALTHCHECK` runs `winnow-health`, which reads the status file and checks `/proc/<pid>/stat` for process identity: it never contacts Immich or Frigate and never loads a model. It reports healthy only when exactly one status file belongs to a live runner (PID plus process start time, so a reused PID does not count), the mode matches `CRON_SCHEDULE`, the phase is appropriate for that mode and the heartbeat (refreshed every 10 s, also during a run) is no more than 120 s old. Missing, stale, symlinked, wrongly owned or permissioned, malformed or ambiguous status is unhealthy. Health is liveness only: a failed last run stays healthy, and `winnow-health` prints that the last run failed. Use the logs and run exit statuses for run success.
 
 SIGTERM (`docker stop`) and SIGINT request a cooperative stop. No new Immich or Frigate request starts afterwards: not a retry, a redirect, the next asset or person, a replacement delete, a reset delete or a queued thumbnail download. The one exception is a single listing of the person's Frigate folder, so that an upload already sent can be matched to its file. A request that is already in flight is **not** cancelled. Its response and that asset's local bookkeeping (tracker mark and batch flush) complete, then the runner exits `143` (SIGTERM) or `130` (SIGINT). The run's summary records `cancelled`. Docker's default stop timeout is 10 s while an upload may take up to 30 s, so the bundled `compose.yml` sets `stop_grace_period: 60s`; keep it longer than your slowest request if you run the image another way. If the stop arrives before a replaced image is deleted, the person stays one image over the cap and the next run finishes the delete. An interrupted `RESET_PERSON=*` keeps the tracker for people whose files were not yet deleted.
 
@@ -233,7 +234,7 @@ True/false settings accept `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` and `on`
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `STRATEGY` | `adaptive` | `adaptive` — embedding-based diversity selection, stops when candidates become redundant; `standard` — up to 30 images; `broad` — up to 100 images. Unattended runs are also capped by `MAX_AUTO_IMAGES` (default 5), so raise that to get more |
+| `STRATEGY` | `adaptive` | `adaptive` (alias `auto`) — embedding-based diversity selection, stops when candidates become redundant; `standard` — up to 30 images; `broad` — up to 100 images; `skip` — skip all people in unattended mode. `MAX_AUTO_IMAGES` (default 5) caps unattended selection |
 | `LIMIT` | *(unset)* | Image count — overrides `STRATEGY`, and is capped by `MAX_AUTO_IMAGES` in the same way |
 | `AUTO_MODE` | *(auto)* | Skip interactive prompts and process all people unattended — auto-detected when no TTY is present (Docker, cron); set `true` to force in a terminal |
 | `VERBOSE` | `false` | Write DEBUG messages to the console and `winnow.log`; otherwise both start at INFO |
@@ -288,9 +289,9 @@ These defaults are tuned for Frigate's ArcFace requirements. winnow will warn on
 | `UNLOAD_MODELS_AFTER_RUN` | `true` | Unload local InsightFace models after each scheduled run so idle containers release RAM and GPU VRAM |
 | `FORCE_CPU` | `false` | Disable GPU — fall back to CPU for all inference |
 | `OPENVINO_DEVICE` | `CPU` | Intel variant only: set `GPU` to use Arc or iGPU; default runs on CPU |
-| `ENABLE_CACHE` | `true` | Currently has no effect: the embedding cache is bypassed and embeddings are recomputed each run (see the cache note under [Exit status and dry run](#exit-status-and-dry-run)) |
+| `ENABLE_CACHE` | `true` | Currently has no effect: the embedding cache is bypassed and embeddings are recomputed each run (see [Photo selection](#photo-selection)) |
 | `DATA_DIR` | `data` | Path for embedding cache and upload tracker JSON files |
-| `INSIGHTFACE_HOME` | *(system)* | InsightFace model cache path (Buffalo_L) |
+| `INSIGHTFACE_HOME` | `~/.insightface` (`/models/.insightface` in Docker) | InsightFace model cache path (Buffalo_L) |
 
 ### Output
 
