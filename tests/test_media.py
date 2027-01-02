@@ -440,8 +440,10 @@ def test_ftex_plugin_close_does_not_close_owned_spool(media, monkeypatch):
 def test_jpeg2000_caught_probe_fault_is_resource_failure(media, monkeypatch, operation):
     """Use the real plugin probe, without depending on an installed JPEG2000 codec.
 
-    Synthetic header parsing and image loading isolate the plugin's broad catch
-    around its descriptor fallback; the actual _open executes that fallback.
+    Synthetic header parsing and image loading isolate the plugin's descriptor
+    fallback and length lookup (broadly caught in Pillow <=13.0, propagated from
+    _get_fp_length in Pillow 13.1+); either way it must become a retryable
+    resource failure.
     """
     from types import SimpleNamespace
 
@@ -466,23 +468,24 @@ def test_jpeg2000_caught_probe_fault_is_resource_failure(media, monkeypatch, ope
     spool = FailingSpool()
     monkeypatch.setattr(media.tempfile, "TemporaryFile", lambda: spool)
     monkeypatch.setattr(Jpeg2KImagePlugin, "_parse_codestream", lambda fp: ((2, 2), "RGB"))
-    reached = []
-
     def open_image(fp):
         def arm_probe():
             spool.armed = True
 
         probe = SimpleNamespace(fp=fp, _parse_comment=arm_probe, size=(2, 2))
-        Jpeg2KImagePlugin.Jpeg2KImageFile._open(probe)
-        reached.append(probe.tile)
-        spool.armed = False
+        if hasattr(Jpeg2KImagePlugin.Jpeg2KImageFile, "_get_fp_length"):
+            probe._get_fp_length = lambda: Jpeg2KImagePlugin.Jpeg2KImageFile._get_fp_length(probe)
+        try:
+            Jpeg2KImagePlugin.Jpeg2KImageFile._open(probe)
+        finally:
+            spool.armed = False
         return Image.new("RGB", (2, 2), "red")
 
     monkeypatch.setattr(Image, "open", open_image)
     response = Response(b"\xff\x4f\xff\x51")
     with pytest.raises(media.MediaError) as error:
         download(media, response)
-    assert reached and spool.faults, f"JPEG2000 did not catch the {operation} fault"
+    assert spool.faults, f"no {operation} fault reached inside JPEG2000 probe"
     assert error.value.reason == "resource"
     assert error.value.retryable
     assert "private" not in str(error.value)

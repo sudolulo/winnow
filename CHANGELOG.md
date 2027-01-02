@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Running the CPU image no longer logs a warning about a missing GPU; it is now an informational message.
 - **Documentation matches current behaviour**: the README, `compose.yml` and `.env.example` now say that the Immich ML backend does not align crops, that the wrong-person check runs as soon as Frigate has any face, and that `RESET_PERSON` also deletes winnow's files in Frigate.
 
+### Security
+
+- **Pillow security update**: upgrade `pillow` from 13.0.0 to 13.1.0 in `uv.lock` to address `GHSA-rr9w-vmjp-9cg9` (`CVE-2026-137940`, moderate; `ImageMath` `INT32_MIN` division/modulo by `-1` triggering SIGFPE) and upstream integer-overflow/OOB-read fixes included in 13.1.0. Preserves the split `onnxruntime` pins (`1.32.0` for `cpu`, `1.27.0` for `gpu`/`rocm`/`intel`).
+
 ### Fixed
 
 - A photo with damaged EXIF or TIFF tags is handled as an unreadable image, so the next smaller rendition is tried instead of failing the photo.
